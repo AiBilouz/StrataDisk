@@ -1,0 +1,21 @@
+[package]
+name = "strata_disk"
+version = "1.0.0"
+edition = "2021"
+description = "StrataDisk — Ultra-fast native Windows parallel disk space & squarified treemap analyzer in pure Rust"
+authors = ["StrataDisk"]
+
+[[bin]]
+name = "StrataDisk"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+overflow-checks = false
+
+[profile.dev]
+opt-level = 1
