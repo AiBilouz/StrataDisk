@@ -60,27 +60,27 @@ impl FileCategory {
         }
     }
 
-    /// Returns `(top_argb, bottom_argb, accent_argb)` for cushion-shaded treemap tiles & badges.
+    /// Returns `(top_argb, bottom_argb, accent_argb)` in a curated Swiss editorial mineral palette.
     pub const fn colors(self) -> (u32, u32, u32) {
         match self {
-            // Vivid Azure / Cyan
-            FileCategory::Code => (0xFF2B8EE5, 0xFF1A5DA8, 0xFF56B6FF),
-            // Luminous Violet / Indigo
-            FileCategory::Media => (0xFF8B5CF6, 0xFF5B34B5, 0xFFB08BFF),
-            // Emerald / Mint
-            FileCategory::Images => (0xFF10B981, 0xFF0A7A57, 0xFF3EE2AA),
-            // Warm Amber / Gold
-            FileCategory::Archives => (0xFFF59E0B, 0xFFB46508, 0xFFFFC14D),
-            // Coral / Rose
-            FileCategory::Executables => (0xFFF43F5E, 0xFFA6203B, 0xFFFF758F),
-            // Teal / Turquoise
-            FileCategory::Documents => (0xFF14B8A6, 0xFF0E766E, 0xFF4CE3D2),
-            // Magenta / Orchid
-            FileCategory::DataAnd3D => (0xFFD946EF, 0xFF9124A5, 0xFFF084FF),
-            // Steel Blue-Grey
-            FileCategory::System => (0xFF64748B, 0xFF425064, 0xFF94A3B8),
-            // Neutral Slate
-            FileCategory::Other => (0xFF526074, 0xFF364152, 0xFF7D8DA4),
+            // Prussian Slate Blue
+            FileCategory::Code => (0xFF3E6485, 0xFF315270, 0xFF2B5275),
+            // Burnt Terracotta
+            FileCategory::Media => (0xFFC85A38, 0xFFAC492B, 0xFFB84323),
+            // Botanical Forest Sage
+            FileCategory::Images => (0xFF427E62, 0xFF346850, 0xFF2E6B4F),
+            // Warm Ochre / Brass
+            FileCategory::Archives => (0xFFC4862E, 0xFFA66F21, 0xFF9E6414),
+            // Deep Rust Crimson
+            FileCategory::Executables => (0xFFAD414B, 0xFF91333C, 0xFF9B2F39),
+            // Muted Petrol Teal
+            FileCategory::Documents => (0xFF38767D, 0xFF2B6066, 0xFF276168),
+            // Dusty Plum / Mineral Slate-Violet
+            FileCategory::DataAnd3D => (0xFF7D5375, 0xFF66415F, 0xFF6D4466),
+            // Warm Taupe Stone
+            FileCategory::System => (0xFF7A736A, 0xFF645E56, 0xFF6B645B),
+            // Cool Clay Stone
+            FileCategory::Other => (0xFF8C857B, 0xFF746E65, 0xFF736D64),
         }
     }
 

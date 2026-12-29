@@ -663,12 +663,12 @@ impl Canvas {
     // ---------- Crisp anti-aliased vector UI icons ----------
 
     pub fn draw_app_logo(&self, x: f32, y: f32, size: f32) {
+        // Flat architectural mark in matte charcoal ink with mineral proportion blocks
         let bg = RectF::new(x, y, size, size);
-        self.fill_round_gradient_v(bg, size * 0.24, 0xFF1A2438, 0xFF0F1624);
-        self.stroke_round_rect(bg, size * 0.24, 0xFF334766, 1.0);
+        self.fill_round_rect(bg, size * 0.22, 0xFF1C1917);
 
-        let p = size * 0.16;
-        let g = size * 0.06;
+        let p = size * 0.18;
+        let g = size * 0.07;
         let inner = size - p * 2.0;
         let lw = inner * 0.56 - g * 0.5;
         let rw = inner - lw - g;
@@ -676,32 +676,12 @@ impl Canvas {
         let lb = inner - lt - g;
         let rt = inner * 0.44 - g * 0.5;
         let rb = inner - rt - g;
-        let rad = (size * 0.08).max(1.5);
+        let rad = (size * 0.06).max(1.2);
 
-        self.fill_round_gradient_v(
-            RectF::new(x + p, y + p, lw, lt),
-            rad,
-            0xFF38BDF8,
-            0xFF0284C7,
-        );
-        self.fill_round_gradient_v(
-            RectF::new(x + p + lw + g, y + p, rw, rt),
-            rad,
-            0xFF8B5CF6,
-            0xFF5B34B5,
-        );
-        self.fill_round_gradient_v(
-            RectF::new(x + p, y + p + lt + g, lw, lb),
-            rad,
-            0xFF10B981,
-            0xFF0A7A57,
-        );
-        self.fill_round_gradient_v(
-            RectF::new(x + p + lw + g, y + p + rt + g, rw, rb),
-            rad,
-            0xFFF59E0B,
-            0xFFD97706,
-        );
+        self.fill_round_rect(RectF::new(x + p, y + p, lw, lt), rad, 0xFFD96941);
+        self.fill_round_rect(RectF::new(x + p + lw + g, y + p, rw, rt), rad, 0xFFF5F1E8);
+        self.fill_round_rect(RectF::new(x + p, y + p + lt + g, lw, lb), rad, 0xFF8C857B);
+        self.fill_round_rect(RectF::new(x + p + lw + g, y + p + rt + g, rw, rb), rad, 0xFFC4862E);
     }
 
     pub fn draw_folder_icon(&self, x: f32, y: f32, size: f32, color: u32) {

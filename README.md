@@ -1,10 +1,10 @@
 # StrataDisk
 
-**Ultra-fast, native Windows disk space and nested squarified treemap analyzer written in pure Rust — zero external crate dependencies, ~587 KB standalone `.exe`.**
+**Ultra-fast, native Windows disk space and nested squarified treemap analyzer written in pure Rust — zero external crate dependencies, ~588 KB standalone `.exe`.**
 
 ![Windows x64](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0284c7?style=flat-square)
 ![Pure Rust](https://img.shields.io/badge/Rust-Zero%20Crates-f97316?style=flat-square)
-![Binary Size](https://img.shields.io/badge/Release%20Binary-~587%20KB-10b981?style=flat-square)
+![Binary Size](https://img.shields.io/badge/Release%20Binary-~588%20KB-10b981?style=flat-square)
 ![License](https://img.shields.io/badge/License-MIT-6366f1?style=flat-square)
 
 ![StrataDisk Squarified Treemap](docs/screenshots/treemap.png)
@@ -44,7 +44,7 @@ Stacked proportional storage ribbon paired with a sortable extension analytics t
 | **Parallel Win32 Scanner** | Multi-threaded work-stealing pool calling `FindFirstFileExW` with `FindExInfoBasic` and `FIND_FIRST_EX_LARGE_FETCH`, extended-length (`\\?\`) path support, reparse-point loop protection, and lock-free per-directory batching. |
 | **Cache-Friendly Arena** | Flat `Vec<FsNode>` index arena with a single contiguous `children_pool`, O(N) iterative bottom-up aggregation (zero recursion), partial O(N) top-500 selection (`select_nth_unstable`), and instant in-memory pruning on Recycle Bin deletion. |
 | **Squarified Treemap** | 2-level nested Bruls-Huizing-van Wijk squarified layout with sub-pixel aggregation and a retained offscreen DIB cache — mouse hover, selection highlights, and floating HUD tooltips redraw in **< 1 ms**. |
-| **Native Windows 11 Chrome** | DWM immersive dark titlebar & rounded corners (`DWMWA_USE_IMMERSIVE_DARK_MODE`), Per-Monitor V2 DPI scaling, double-buffered anti-aliased GDI+ rendering, custom vector icons, and a multi-resolution `.ico` + manifest generated in `build.rs`. |
+| **Native Windows 11 Chrome** | Warm alabaster architectural light theme (`#F5F1E8`) with matching light DWM titlebar & rounded corners, Swiss editorial mineral treemap palette, Per-Monitor V2 DPI scaling, double-buffered anti-aliased GDI+ rendering, and a multi-resolution `.ico` + manifest generated in `build.rs`. |
 | **Native Shell Actions** | Drag-and-drop folder analysis (`WM_DROPFILES`), mounted drive quick-pills, native folder picker, Explorer reveal (`/select`), clipboard path copy, safe Recycle Bin move (`SHFileOperationW` + `FOF_ALLOWUNDO`), right-click context menus, and CSV/JSON export. |
 
 ## Keyboard Shortcuts

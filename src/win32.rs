@@ -831,7 +831,11 @@ pub fn apply_dark_window_chrome(hwnd: HWND, caption_rgb: u32, text_rgb: u32) {
         type FnDwm = unsafe extern "system" fn(HWND, u32, *const c_void, u32) -> i32;
         let set_attr: FnDwm = std::mem::transmute(proc);
 
-        let dark: BOOL = 1;
+        // Automatically choose light or dark immersive caption chrome from caption luminance
+        let r = ((caption_rgb >> 16) & 0xFF) as u32;
+        let g = ((caption_rgb >> 8) & 0xFF) as u32;
+        let b = (caption_rgb & 0xFF) as u32;
+        let dark: BOOL = if (r * 299 + g * 587 + b * 114) / 1000 < 128 { 1 } else { 0 };
         let _ = set_attr(
             hwnd,
             DWMWA_USE_IMMERSIVE_DARK_MODE,

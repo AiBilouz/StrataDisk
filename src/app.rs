@@ -11,7 +11,7 @@ use crate::format::{
 use crate::gfx::{Canvas, FontCache, Surface};
 use crate::model::{FsTree, NO_PARENT};
 use crate::scanner::{enumerate_drives, normalize_root_path, start_scan_async, DriveInfo, ScanHandle};
-use crate::theme::{self, dim_color, dp, lighten_color, with_alpha};
+use crate::theme::{self, dim_color, dp, fade_to_paper, with_alpha};
 use crate::treemap::{compute_treemap, TreemapLayout};
 use crate::win32::{
     apply_dark_window_chrome, browse_for_folder, confirm_dialog, copy_to_clipboard,
@@ -716,40 +716,40 @@ impl AppState {
                     tile.rect.width,
                     tile.rect.height,
                 );
-                let (mut top_c, mut bot_c, accent) = if tile.is_aggregate {
-                    (0xFF283344, 0xFF1A2230, 0xFF4B5C75)
+                let (mut top_c, mut bot_c, _accent) = if tile.is_aggregate {
+                    (0xFFD6CFC2, 0xFFC7BFB1, 0xFF8C857B)
                 } else {
                     tile.category.colors()
                 };
 
                 if tile.is_dir && !tile.is_aggregate {
-                    // Subtle deeper tone for collapsed directories so files pop
-                    top_c = dim_color(top_c, 0.84);
-                    bot_c = dim_color(bot_c, 0.78);
+                    // Subtle deeper mineral tone for collapsed directories so individual files lead
+                    top_c = dim_color(top_c, 0.88);
+                    bot_c = dim_color(bot_c, 0.84);
                 }
 
                 if filtering && !tile.matches_filter {
-                    top_c = dim_color(top_c, 0.25);
-                    bot_c = dim_color(bot_c, 0.22);
+                    top_c = fade_to_paper(top_c, 0.78);
+                    bot_c = fade_to_paper(bot_c, 0.78);
                 }
 
                 let rad = if lr.width > dp(16.0, s) && lr.height > dp(16.0, s) {
-                    dp(3.0, s)
+                    dp(4.0, s)
                 } else {
                     0.0
                 };
                 canvas.fill_round_gradient_v(lr, rad, top_c, bot_c);
 
-                // Subtle top specular highlight & crisp border for cushion depth
+                // Crisp editorial separator hairline — no glowing rims
                 if lr.width >= dp(8.0, s) && lr.height >= dp(8.0, s) {
                     let rim_col = if filtering && tile.matches_filter {
-                        with_alpha(lighten_color(accent, 0.35), 220)
+                        theme::TEXT_PRIMARY
                     } else if filtering && !tile.matches_filter {
-                        0x30000000
+                        0x221C1917
                     } else {
-                        0x36FFFFFF
+                        0x33FDFBF7
                     };
-                    let rim_w = if filtering && tile.matches_filter { 1.4 } else { 0.8 };
+                    let rim_w = if filtering && tile.matches_filter { 1.6 } else { 0.8 };
                     canvas.stroke_round_rect(lr.inset(0.5, 0.5), rad, rim_col, rim_w);
                 }
 
@@ -765,13 +765,13 @@ impl AppState {
                             n.name.to_string()
                         }
                     };
-                    let text_alpha = if filtering && !tile.matches_filter {
-                        90u8
+                    let (txt_col, sub_col) = if tile.is_aggregate {
+                        (theme::TEXT_SECONDARY, theme::TEXT_MUTED)
+                    } else if filtering && !tile.matches_filter {
+                        (with_alpha(theme::TEXT_SECONDARY, 145), with_alpha(theme::TEXT_MUTED, 130))
                     } else {
-                        248u8
+                        (theme::TEXT_ON_TILE, with_alpha(0xFFFDFBF7, 215))
                     };
-                    let txt_col = with_alpha(theme::TEXT_ON_TILE, text_alpha);
-                    let sub_col = with_alpha(0xFFE2E8F0, (text_alpha as f32 * 0.82) as u8);
                     let pad_x = dp(5.0, s);
                     let pad_y = dp(3.0, s);
 
@@ -983,7 +983,7 @@ impl AppState {
             dp(15.0, s),
         );
         c.draw_text(
-            "SPACE ANALYZER",
+            "Disk space map",
             sub_r,
             self.fonts.tiny,
             self.fonts.fmt_left_mid,
@@ -1100,7 +1100,7 @@ impl AppState {
                 pr.width - dp(35.0, s),
                 dp(3.5, s),
             );
-            c.fill_round_rect(bar_r, dp(2.0, s), 0xFF0B0F17);
+            c.fill_round_rect(bar_r, dp(2.0, s), theme::BORDER_SUBTLE);
             let frac = d.used_fraction();
             let fill_col = if frac >= 0.90 {
                 theme::ACCENT_DANGER
@@ -1130,14 +1130,14 @@ impl AppState {
         let hovered = self.is_hovered_action(action);
         let (bg, border, fg) = if danger {
             (
-                if hovered { 0xFFDC2626 } else { 0xFFB91C1C },
-                0xFFF87171,
+                if hovered { 0xFF991B1B } else { theme::ACCENT_DANGER },
+                theme::ACCENT_DANGER,
                 theme::TEXT_ON_TILE,
             )
         } else if primary {
             (
-                if hovered { 0xFF0EA5E9 } else { 0xFF0284C7 },
-                0xFF38BDF8,
+                if hovered { 0xFF312C28 } else { theme::TEXT_PRIMARY },
+                theme::TEXT_PRIMARY,
                 theme::TEXT_ON_TILE,
             )
         } else {
@@ -1155,8 +1155,8 @@ impl AppState {
                 theme::TEXT_PRIMARY,
             )
         };
-        c.fill_round_rect(rect, dp(6.0, s), bg);
-        c.stroke_round_rect(rect, dp(6.0, s), border, 1.0);
+        c.fill_round_rect(rect, dp(8.0, s), bg);
+        c.stroke_round_rect(rect, dp(8.0, s), border, 1.0);
         c.draw_text(
             label,
             rect,
@@ -1171,7 +1171,7 @@ impl AppState {
         let s = self.scale;
         let hovered = self.is_hovered_action(&HitAction::SearchBox);
         let bg = if self.search_focused {
-            0xFF0E1520
+            theme::BG_SURFACE
         } else if hovered {
             theme::BG_ELEVATED
         } else {
@@ -1185,8 +1185,8 @@ impl AppState {
             theme::BORDER_SUBTLE
         };
 
-        c.fill_round_rect(rect, dp(6.0, s), bg);
-        c.stroke_round_rect(rect, dp(6.0, s), border, if self.search_focused { 1.4 } else { 1.0 });
+        c.fill_round_rect(rect, dp(8.0, s), bg);
+        c.stroke_round_rect(rect, dp(8.0, s), border, if self.search_focused { 1.4 } else { 1.0 });
 
         c.draw_search_icon(
             rect.x + dp(14.0, s),
@@ -1218,7 +1218,7 @@ impl AppState {
             );
         } else {
             c.draw_text(
-                "Filter name or .ext (Ctrl+F)",
+                "Search name or .ext",
                 txt_r,
                 self.fonts.small,
                 self.fonts.fmt_left_mid,
@@ -1274,7 +1274,7 @@ impl AppState {
 
     fn draw_nav_bar(&mut self, c: &Canvas, m: &LayoutMetrics) {
         let s = self.scale;
-        c.fill_rect(m.nav_bar, 0xFF0F141D);
+        c.fill_rect(m.nav_bar, theme::BG_NAV);
         c.draw_line(
             0.0,
             m.nav_bar.bottom() - 1.0,
@@ -1308,10 +1308,10 @@ impl AppState {
             let active = self.active_tab == *tab;
             let hov = self.is_hovered_action(&act);
             if active {
-                c.fill_round_rect(tr, dp(5.0, s), theme::BG_SELECTED);
-                c.stroke_round_rect(tr, dp(5.0, s), with_alpha(theme::ACCENT_PRIMARY, 160), 1.0);
+                c.fill_round_rect(tr, dp(6.0, s), theme::BG_SURFACE);
+                c.stroke_round_rect(tr, dp(6.0, s), theme::BORDER_STRONG, 1.0);
             } else if hov {
-                c.fill_round_rect(tr, dp(5.0, s), theme::BG_ELEVATED);
+                c.fill_round_rect(tr, dp(6.0, s), theme::BG_ELEVATED);
             }
             c.draw_text(
                 tab.label(),
@@ -1323,7 +1323,7 @@ impl AppState {
                 },
                 self.fonts.fmt_center_mid,
                 if active {
-                    theme::ACCENT_PRIMARY
+                    theme::TEXT_PRIMARY
                 } else if hov {
                     theme::TEXT_PRIMARY
                 } else {
@@ -1492,7 +1492,7 @@ impl AppState {
         let s = self.scale;
         let bar_h = dp(3.0, s);
         let y = m.body.y;
-        c.fill_rect(RectF::new(0.0, y, m.body.width, bar_h), 0xFF172030);
+        c.fill_rect(RectF::new(0.0, y, m.body.width, bar_h), theme::BORDER_SUBTLE);
 
         let elapsed = self.anim_started.elapsed().as_secs_f32();
         let cycle = (elapsed * 0.85) % 1.0;
@@ -1500,7 +1500,7 @@ impl AppState {
         let sx = -seg_w + cycle * (m.body.width + seg_w);
         c.fill_gradient_h(
             RectF::new(sx, y, seg_w, bar_h),
-            0x0038BDF8,
+            with_alpha(theme::ACCENT_PRIMARY, 0),
             theme::ACCENT_PRIMARY,
         );
     }
@@ -1557,9 +1557,9 @@ impl AppState {
         let stats_y = card.y + dp(82.0, s);
         let col_w = (card.width - pad * 2.0) / 3.0;
         let items = [
-            ("FILES SCANNED", format_count(files)),
-            ("FOLDERS", format_count(dirs)),
-            ("TOTAL SIZE", format_bytes(bytes)),
+            ("Files scanned", format_count(files)),
+            ("Folders", format_count(dirs)),
+            ("Total size", format_bytes(bytes)),
         ];
         for (i, (lbl, val)) in items.iter().enumerate() {
             let x = card.x + pad + col_w * i as f32;
@@ -1639,11 +1639,11 @@ impl AppState {
                 }
             }
 
-            // Overlay hovered tile glow
+            // Overlay hovered tile crisp warm ink outline
             if let Some(ti) = self.hovered_tile {
                 if let Some(tile) = self.treemap_layout.tiles.get(ti) {
-                    c.fill_round_rect(tile.rect, dp(3.0, s), 0x26FFFFFF);
-                    c.stroke_round_rect(tile.rect, dp(3.0, s), 0xF0FFFFFF, 2.0);
+                    c.fill_round_rect(tile.rect, dp(4.0, s), 0x1EFFFFFF);
+                    c.stroke_round_rect(tile.rect, dp(4.0, s), theme::TEXT_PRIMARY, 2.0);
                 }
             }
         } else {
@@ -1684,13 +1684,13 @@ impl AppState {
             let node = tree.node(inspect_id);
             let is_hover_preview = self.hovered_tile.is_some() || self.hovered_group.is_some();
 
-            // Header badge
+            // Header label (sentence case)
             let hdr_lbl = if is_hover_preview {
-                "INSPECTING"
+                "Inspecting"
             } else if self.selected_node.is_some() {
-                "SELECTED ITEM"
+                "Selected item"
             } else {
-                "CURRENT FOLDER"
+                "Current folder"
             };
             c.draw_text(
                 hdr_lbl,
@@ -1804,10 +1804,10 @@ impl AppState {
             let row_h = ((avail_grid_h - dp(4.0, s)) * 0.5).clamp(dp(26.0, s), dp(34.0, s));
             let half_w = (card1.width - pad * 2.0 - dp(8.0, s)) * 0.5;
             let stats = [
-                ("FILES", format_count(node.file_count)),
-                ("FOLDERS", format_count(node.dir_count)),
-                ("MODIFIED", format_filetime_local(node.modified)),
-                ("EXACT BYTES", format_count(node.size)),
+                ("Files", format_count(node.file_count)),
+                ("Folders", format_count(node.dir_count)),
+                ("Modified", format_filetime_local(node.modified)),
+                ("Exact bytes", format_count(node.size)),
             ];
             for (i, (k, v)) in stats.iter().enumerate() {
                 let col = (i % 2) as f32;
@@ -1894,11 +1894,11 @@ impl AppState {
             c.stroke_round_rect(card2, dp(10.0, s), theme::BORDER_SUBTLE, 1.0);
 
             c.draw_text(
-                "CATEGORY BREAKDOWN",
+                "Category breakdown",
                 RectF::new(card2.x + pad, card2.y + dp(11.0, s), card2.width * 0.65, dp(15.0, s)),
-                self.fonts.tiny,
+                self.fonts.small_bold,
                 self.fonts.fmt_left_mid,
-                theme::TEXT_MUTED,
+                theme::TEXT_SECONDARY,
             );
 
             if self.category_filter.is_some() {
@@ -1906,21 +1906,21 @@ impl AppState {
                     card2.right() - pad - dp(66.0, s),
                     card2.y + dp(9.0, s),
                     dp(66.0, s),
-                    dp(18.0, s),
+                    dp(19.0, s),
                 );
                 let act = HitAction::CategoryFilter(None);
                 let hov = self.is_hovered_action(&act);
                 c.fill_round_rect(
                     clr_r,
-                    dp(9.0, s),
-                    if hov { 0xFF0284C7 } else { theme::BG_SELECTED },
+                    dp(6.0, s),
+                    if hov { theme::TEXT_PRIMARY } else { theme::BG_SELECTED },
                 );
                 c.draw_text(
-                    "Show All",
+                    "Reset",
                     clr_r,
                     self.fonts.tiny,
                     self.fonts.fmt_center_mid,
-                    theme::ACCENT_PRIMARY,
+                    if hov { theme::TEXT_ON_TILE } else { theme::TEXT_PRIMARY },
                 );
                 self.push_zone(clr_r, act, true, false);
             }
@@ -2300,29 +2300,36 @@ impl AppState {
             let active = app.category_filter == cat;
             let hov = app.is_hovered_action(&act);
             let bg = if active {
-                with_alpha(accent, 52)
+                theme::TEXT_PRIMARY
             } else if hov {
                 theme::BG_ELEVATED
             } else {
                 theme::BG_SURFACE
             };
             let bdr = if active {
-                accent
+                theme::TEXT_PRIMARY
             } else {
                 theme::BORDER_SUBTLE
             };
-            c.fill_round_rect(r, dp(13.0, s), bg);
-            c.stroke_round_rect(r, dp(13.0, s), bdr, 1.0);
+            c.fill_round_rect(r, dp(6.0, s), bg);
+            c.stroke_round_rect(r, dp(6.0, s), bdr, 1.0);
+            if !active && cat.is_some() {
+                c.fill_circle(r.x + dp(10.0, s), r.y + r.height * 0.5, dp(3.0, s), accent);
+            }
             c.draw_text(
                 label,
-                r,
+                if !active && cat.is_some() {
+                    RectF::new(r.x + dp(8.0, s), r.y, r.width - dp(8.0, s), r.height)
+                } else {
+                    r
+                },
                 if active {
                     app.fonts.small_bold
                 } else {
                     app.fonts.small
                 },
                 app.fonts.fmt_center_mid,
-                if active { accent } else { theme::TEXT_SECONDARY },
+                if active { theme::TEXT_ON_TILE } else { theme::TEXT_SECONDARY },
             );
             app.push_zone(r, act, true, false);
             px += pw + dp(6.0, s);
@@ -2633,14 +2640,14 @@ impl AppState {
         let total_bytes = tree.node(0).size.max(1);
         c.draw_text(
             &format!(
-                "STORAGE COMPOSITION  •  {} across {} extensions",
+                "Storage composition  •  {} across {} extensions",
                 format_bytes(tree.node(0).size),
                 format_count(tree.ext_stats.len() as u64)
             ),
             RectF::new(ribbon.x + pad, ribbon.y + dp(10.0, s), ribbon.width - pad * 2.0, dp(16.0, s)),
-            self.fonts.tiny,
+            self.fonts.small_bold,
             self.fonts.fmt_left_mid,
-            theme::TEXT_MUTED,
+            theme::TEXT_SECONDARY,
         );
 
         let mut cats: Vec<(FileCategory, u64, u64)> = FileCategory::ALL
@@ -2950,13 +2957,13 @@ impl AppState {
         if self.scroll_info.max_scroll <= 0.5 {
             return;
         }
-        c.fill_round_rect(self.scroll_info.track, dp(4.0, s), 0xFF0E131B);
+        c.fill_round_rect(self.scroll_info.track, dp(4.0, s), theme::BG_CHROME);
         let col = if self.dragging_scroll {
             theme::ACCENT_PRIMARY
         } else if self.is_hovered_action(&HitAction::ScrollbarTrack) {
-            0xFF4B6080
+            theme::TEXT_MUTED
         } else {
-            0xFF2D3B52
+            theme::BORDER_STRONG
         };
         c.fill_round_rect(self.scroll_info.thumb, dp(4.0, s), col);
         self.push_zone(self.scroll_info.track, HitAction::ScrollbarTrack, true, false);
@@ -3045,14 +3052,14 @@ impl AppState {
         }
 
         let tip_r = RectF::new(tx, ty, tip_w, tip_h);
-        // Soft drop shadow
+        // Subtle light-mode floating elevation shadow
         c.fill_round_rect(
-            RectF::new(tip_r.x + dp(3.0, s), tip_r.y + dp(4.0, s), tip_r.width, tip_r.height),
-            dp(8.0, s),
-            0x78000000,
+            RectF::new(tip_r.x + dp(2.0, s), tip_r.y + dp(4.0, s), tip_r.width, tip_r.height),
+            dp(10.0, s),
+            0x221C1917,
         );
-        c.fill_round_rect(tip_r, dp(8.0, s), theme::BG_TOOLTIP);
-        c.stroke_round_rect(tip_r, dp(8.0, s), with_alpha(accent, 190), 1.2);
+        c.fill_round_rect(tip_r, dp(10.0, s), theme::BG_TOOLTIP);
+        c.stroke_round_rect(tip_r, dp(10.0, s), theme::BORDER_STRONG, 1.0);
 
         // Left vertical accent stripe
         c.fill_round_rect(
