@@ -1,34 +1,41 @@
 use std::path::Path;
 use std::ptr::{null, null_mut};
+use std::rc::Rc;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::Instant;
 
 use crate::category::FileCategory;
+use crate::dupes::{find_duplicates, DuplicateReport};
 use crate::format::{
     format_bytes, format_bytes_compact, format_count, format_duration_ms, format_percent,
 };
 use crate::gfx::{Canvas, FontCache, Surface};
-use crate::model::{FsTree, NO_PARENT};
-use crate::scanner::{enumerate_drives, normalize_root_path, start_scan_async, DriveInfo, ScanHandle};
+use crate::model::{CategoryStat, FsTree, MAX_LARGEST, NO_PARENT};
+use crate::query::{contains_ci, largest_matching, Query};
+use crate::scanner::{
+    enumerate_drives_async, normalize_root_path, start_scan_async, DriveInfo, ScanHandle,
+};
 use crate::theme::{self, dim_color, dp, fade_to_paper, with_alpha};
 use crate::treemap::{compute_treemap, TreemapLayout};
 use crate::win32::{
     apply_dark_window_chrome, browse_for_folder, confirm_dialog, copy_to_clipboard,
     extract_dropped_path, format_filetime_local, get_window_dpi, hiword, hiword_wparam,
-    is_key_down, loword, move_to_recycle_bin, paste_from_clipboard, reveal_in_explorer,
-    save_file_dialog, to_wide, AppendMenuW, BeginPaint, ClientToScreen, CreatePopupMenu,
-    DefWindowProcW, DestroyMenu, DragAcceptFiles, EndPaint, GetClientRect, GetDC,
-    GetWindowLongPtrW, InvalidateRect, KillTimer, LoadCursorW, PostQuitMessage, ReleaseDC,
-    SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, TrackMouseEvent,
-    TrackPopupMenu, GWLP_USERDATA, HDC, HDROP, HTCLIENT, HWND, IDC_ARROW, IDC_HAND, IDC_IBEAM, LPARAM,
-    LRESULT, MF_GRAYED, MF_SEPARATOR, MF_STRING, MINMAXINFO, PAINTSTRUCT, POINT, RECT, RectF,
-    TME_LEAVE, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TRACKMOUSEEVENT, UINT, VK_BACK,
-    VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F5, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT,
-    VK_PRIOR, VK_RETURN, VK_UP, WM_APP_SCAN_DONE, WM_CHAR, WM_CLOSE, WM_CREATE, WM_DESTROY,
-    WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KILLFOCUS,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSELEAVE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WPARAM,
+    is_key_down, lacks_recycle_bin, loword, move_to_recycle_bin, paste_from_clipboard,
+    reveal_in_explorer, save_file_dialog, to_wide, AppendMenuW, BeginPaint, ClientToScreen,
+    CreatePopupMenu, DefWindowProcW, DestroyMenu, DestroyWindow, DragAcceptFiles, EndPaint,
+    GetClientRect, GetWindowLongPtrW, InvalidateRect, KillTimer, LoadCursorW, PostMessageW,
+    PostQuitMessage, RecycleOutcome, ReleaseCapture, SetCapture, SetCursor, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, TrackMouseEvent, TrackPopupMenu,
+    GWLP_USERDATA, HDC, HDROP, HTCLIENT, HWND, IDC_ARROW, IDC_HAND, IDC_IBEAM, LPARAM, LRESULT,
+    MF_GRAYED, MF_SEPARATOR, MF_STRING, MINMAXINFO, PAINTSTRUCT, POINT, RECT, RectF, TME_LEAVE,
+    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TRACKMOUSEEVENT, UINT, VK_BACK, VK_CONTROL,
+    VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F5, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR,
+    VK_RETURN, VK_UP, WM_APP_DRIVES_READY, WM_APP_DUPES_DONE, WM_APP_SCAN_DONE, WM_CHAR, WM_CLOSE,
+    WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN,
+    WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSELEAVE, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WPARAM,
 };
 
 const TIMER_ANIM: usize = 1;
@@ -44,6 +51,7 @@ pub enum ViewTab {
     Folders,
     LargestFiles,
     FileTypes,
+    Duplicates,
 }
 
 impl ViewTab {
@@ -53,6 +61,7 @@ impl ViewTab {
             "folders" | "tree" | "explorer" => Some(Self::Folders),
             "largest" | "files" => Some(Self::LargestFiles),
             "types" | "extensions" | "ext" => Some(Self::FileTypes),
+            "duplicates" | "dupes" | "dup" => Some(Self::Duplicates),
             _ => None,
         }
     }
@@ -63,6 +72,7 @@ impl ViewTab {
             ViewTab::Folders => "Folders",
             ViewTab::LargestFiles => "Largest Files",
             ViewTab::FileTypes => "File Types",
+            ViewTab::Duplicates => "Duplicates",
         }
     }
 }
@@ -117,7 +127,43 @@ enum HitAction {
     SortHeader(SortCol),
     TableNodeRow(u32),
     TableExtRow(String),
+    DupeGroupRow(usize),
+    RescanDupes,
     ScrollbarTrack,
+}
+
+/// Work that opens a modal window (dialog, menu, shell prompt).
+///
+/// Modal windows run their own message loop, which calls back into `wnd_proc`. They are therefore
+/// started by `run_deferred` after the current message is done and `AppState` is no longer borrowed.
+enum Deferred {
+    Browse,
+    Export,
+    Reveal(String),
+    NodeMenu { node: u32, x: i32, y: i32 },
+    Recycle(u32),
+}
+
+/// Everything needed to recycle an item, captured before the confirmation dialog opens.
+struct RecycleRequest {
+    node: u32,
+    tree_version: u64,
+    path: String,
+    name: String,
+    size: String,
+    is_dir: bool,
+}
+
+/// The inputs a table's row list depends on. The list is rebuilt only when one of them changes.
+#[derive(Clone, PartialEq)]
+struct RowKey {
+    tree_version: u64,
+    tab: ViewTab,
+    dir: u32,
+    query: Query,
+    category: Option<FileCategory>,
+    sort_col: SortCol,
+    sort_desc: bool,
 }
 
 #[derive(Clone)]
@@ -158,9 +204,15 @@ pub struct AppState {
 
     // Storage & scan state
     drives: Vec<DriveInfo>,
-    tree: Option<FsTree>,
+    drives_slot: Arc<Mutex<Option<Vec<DriveInfo>>>>,
+    tree: Option<Rc<FsTree>>,
+    /// Bumped whenever node ids or sizes change, so stale ids and caches can be recognised.
+    tree_version: u64,
     active_scan: Option<Arc<ScanHandle>>,
     scan_generation: usize,
+    last_target: Option<String>,
+    /// Folder to return to after rescanning the same root, relative to that root.
+    restore_dir: Option<String>,
     current_dir: u32,
     selected_node: Option<u32>,
 
@@ -183,8 +235,20 @@ pub struct AppState {
     mouse_inside: bool,
     hovered_tile: Option<usize>,
     hovered_group: Option<u32>,
-    hovered_zone: Option<usize>,
+    hovered_zone: Option<HitZone>,
     hit_zones: Vec<HitZone>,
+    /// The last click changed folder, so the second half of a double-click must not act on
+    /// whatever has moved under the cursor.
+    click_navigated: bool,
+    deferred: Option<Deferred>,
+
+    // Derived data, rebuilt when its inputs change
+    row_cache: Option<(RowKey, Rc<Vec<u32>>)>,
+    category_cache: Option<(u64, u32, [CategoryStat; 9])>,
+    dupes_report: Option<DuplicateReport>,
+    dupes_slot: Arc<Mutex<Option<DuplicateReport>>>,
+    dupes_scanning: bool,
+    selected_dupe_group: Option<usize>,
 
     // Feedback & animation
     timer_running: bool,
@@ -197,7 +261,6 @@ impl AppState {
     pub fn new(hwnd: HWND, config: LaunchConfig) -> Self {
         let dpi = get_window_dpi(hwnd);
         let scale = dpi as f32 / 96.0;
-        let drives = enumerate_drives();
         let initial_tab = config.initial_tab;
         let initial_search = config.initial_search.clone().unwrap_or_default();
 
@@ -212,10 +275,14 @@ impl AppState {
             treemap_surface: Surface::new(),
             treemap_dirty: true,
             fonts: FontCache::new(scale),
-            drives,
+            drives: Vec::new(),
+            drives_slot: Arc::new(Mutex::new(None)),
             tree: None,
+            tree_version: 0,
             active_scan: None,
             scan_generation: 0,
+            last_target: None,
+            restore_dir: None,
             current_dir: 0,
             selected_node: None,
             active_tab: initial_tab,
@@ -236,6 +303,14 @@ impl AppState {
             hovered_group: None,
             hovered_zone: None,
             hit_zones: Vec::with_capacity(128),
+            click_navigated: false,
+            deferred: None,
+            row_cache: None,
+            category_cache: None,
+            dupes_report: None,
+            dupes_slot: Arc::new(Mutex::new(None)),
+            dupes_scanning: false,
+            selected_dupe_group: None,
             timer_running: false,
             anim_started: Instant::now(),
             toast: None,
@@ -253,7 +328,6 @@ impl AppState {
             .initial_path
             .clone()
             .or_else(|| std::env::var("USERPROFILE").ok())
-            .or_else(|| self.drives.first().map(|d| d.root.clone()))
             .unwrap_or_else(|| String::from("C:\\"));
         self.begin_scan(target);
     }
@@ -268,12 +342,47 @@ impl AppState {
             prev.cancel();
         }
         self.scan_generation += 1;
-        self.drives = enumerate_drives();
+        self.refresh_drives();
+        self.restore_dir = self
+            .tree
+            .as_ref()
+            .filter(|t| t.root_path == normalized && self.current_dir != 0)
+            .map(|t| t.relative_path(self.current_dir, 0));
+        self.last_target = Some(normalized.clone());
         let handle = start_scan_async(normalized.clone(), self.hwnd, self.scan_generation);
         self.active_scan = Some(handle);
         self.anim_started = Instant::now();
-        self.update_window_title(&format!("StrataDisk — Scanning {}...", normalized));
+        self.update_window_title(&format!("StrataDisk \u{2014} Scanning {}...", normalized));
         self.sync_timer();
+        self.invalidate();
+    }
+
+    fn refresh_drives(&self) {
+        enumerate_drives_async(Arc::clone(&self.drives_slot), self.hwnd);
+    }
+
+    fn on_drives_ready(&mut self) {
+        if let Some(drives) = self.drives_slot.lock().ok().and_then(|mut g| g.take()) {
+            self.drives = drives;
+            self.invalidate();
+        }
+    }
+
+    fn rescan(&mut self) {
+        let root = self.tree.as_ref().map(|t| t.root_path.clone());
+        if let Some(path) = root.or_else(|| self.last_target.clone()) {
+            self.begin_scan(path);
+        }
+    }
+
+    fn query(&self) -> Query {
+        Query::parse(&self.search_query)
+    }
+
+    fn set_search(&mut self, text: String) {
+        self.search_query = text;
+        self.treemap_dirty = true;
+        self.scroll_y = 0.0;
         self.invalidate();
     }
 
@@ -282,7 +391,7 @@ impl AppState {
             prev.cancel();
             self.set_toast("Scan cancelled".to_string(), theme::ACCENT_WARNING);
             if let Some(t) = &self.tree {
-                self.update_window_title(&format!("StrataDisk — {}", t.root_path));
+                self.update_window_title(&format!("StrataDisk \u{2014} {}", t.root_path));
             } else {
                 self.update_window_title("StrataDisk");
             }
@@ -298,7 +407,7 @@ impl AppState {
         if let Some(handle) = self.active_scan.take() {
             if let Some(tree) = handle.take_result() {
                 let title = format!(
-                    "StrataDisk — {} ({})",
+                    "StrataDisk \u{2014} {} ({})",
                     tree.root_path,
                     format_bytes(tree.node(0).size)
                 );
@@ -307,17 +416,77 @@ impl AppState {
                     format_count(tree.node(0).file_count),
                     format_duration_ms(tree.scan_duration_ms)
                 );
-                self.tree = Some(tree);
-                self.current_dir = 0;
+                self.current_dir = self
+                    .restore_dir
+                    .take()
+                    .map_or(0, |relative| tree.resolve_dir(&relative));
+                self.tree = Some(Rc::new(tree));
+                self.tree_version += 1;
+                self.dupes_report = None;
+                self.dupes_scanning = false;
+                self.selected_dupe_group = None;
                 self.selected_node = None;
                 self.hovered_tile = None;
                 self.hovered_group = None;
                 self.scroll_y = 0.0;
                 self.treemap_dirty = true;
                 self.update_window_title(&title);
+                if self.active_tab == ViewTab::Duplicates {
+                    self.start_dupes_scan();
+                }
                 if self.config.screenshot_path.is_none() {
                     self.set_toast(msg, theme::ACCENT_SUCCESS);
                 }
+            }
+        }
+        self.sync_timer();
+        self.invalidate();
+    }
+
+    fn start_dupes_scan(&mut self) {
+        if self.dupes_scanning {
+            return;
+        }
+        let Some(tree_rc) = &self.tree else {
+            return;
+        };
+        self.dupes_scanning = true;
+        let tree_clone = (**tree_rc).clone();
+        let ver = self.tree_version;
+        let slot = Arc::clone(&self.dupes_slot);
+        let hwnd_raw = self.hwnd as usize;
+        thread::spawn(move || {
+            let report = find_duplicates(&tree_clone, ver);
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(report);
+            }
+            unsafe {
+                PostMessageW(hwnd_raw as HWND, WM_APP_DUPES_DONE, 0, 0);
+            }
+        });
+        self.sync_timer();
+        self.invalidate();
+    }
+
+    fn on_dupes_done(&mut self) {
+        self.dupes_scanning = false;
+        let rep_opt = self.dupes_slot.lock().ok().and_then(|mut g| g.take());
+        if let Some(mut rep) = rep_opt {
+            if let Some(tree) = &self.tree {
+                if rep.tree_version != self.tree_version {
+                    rep.prune_deleted(tree, self.tree_version);
+                }
+            }
+            let msg = format!(
+                "Verified {} duplicate groups ({} wasted) in {}",
+                rep.groups.len(),
+                format_bytes(rep.wasted_bytes),
+                format_duration_ms(rep.duration_ms)
+            );
+            self.dupes_report = Some(rep);
+            self.selected_dupe_group = Some(0);
+            if self.config.screenshot_path.is_none() {
+                self.set_toast(msg, theme::ACCENT_PRIMARY);
             }
         }
         self.sync_timer();
@@ -341,8 +510,10 @@ impl AppState {
     }
 
     fn sync_timer(&mut self) {
-        let need_timer =
-            self.active_scan.is_some() || self.search_focused || self.toast.is_some();
+        let need_timer = self.active_scan.is_some()
+            || self.dupes_scanning
+            || self.search_focused
+            || self.toast.is_some();
         if need_timer && !self.timer_running {
             unsafe {
                 SetTimer(self.hwnd, TIMER_ANIM, 33, null());
@@ -393,6 +564,8 @@ impl AppState {
             self.hovered_group = None;
             if tab == ViewTab::Treemap {
                 self.treemap_dirty = true;
+            } else if tab == ViewTab::Duplicates && self.dupes_report.is_none() && self.tree.is_some() {
+                self.start_dupes_scan();
             }
             self.invalidate();
         }
@@ -408,147 +581,76 @@ impl AppState {
         }
     }
 
-    fn action_reveal(&self, node_id: u32) {
-        if let Some(tree) = &self.tree {
-            let path = tree.full_path(node_id);
-            reveal_in_explorer(self.hwnd, &path);
-        }
+    fn action_reveal(&mut self, node_id: u32) {
+        self.deferred = self
+            .tree
+            .as_ref()
+            .map(|tree| Deferred::Reveal(tree.full_path(node_id)));
     }
 
-    fn action_recycle(&mut self, node_id: u32) {
+    fn recycle_request(&self, node_id: u32) -> Option<RecycleRequest> {
+        let tree = self.tree.as_ref()?;
         if node_id == 0 {
-            return;
+            return None;
         }
-        let Some((path, name, size_str, is_dir)) = self.tree.as_ref().map(|t| {
-            let n = t.node(node_id);
-            (
-                t.full_path(node_id),
-                n.name.to_string(),
-                format_bytes(n.size),
-                n.is_dir,
-            )
-        }) else {
-            return;
-        };
-
-        let kind = if is_dir { "folder" } else { "file" };
-        let msg = format!(
-            "Move this {} to the Windows Recycle Bin?\n\n{}\nSize: {}\n\nPath: {}",
-            kind, name, size_str, path
-        );
-        if !confirm_dialog(self.hwnd, "Move to Recycle Bin", &msg) {
-            return;
-        }
-
-        if move_to_recycle_bin(self.hwnd, &path) {
-            if let Some(tree) = &mut self.tree {
-                tree.mark_deleted(node_id);
-                if self.current_dir == node_id {
-                    self.current_dir = tree.node(node_id).parent.min(0);
-                }
-                if self.selected_node == Some(node_id) {
-                    self.selected_node = None;
-                }
-                self.hovered_tile = None;
-                self.hovered_group = None;
-                self.treemap_dirty = true;
-            }
-            self.drives = enumerate_drives();
-            self.set_toast(
-                format!("Moved '{}' ({}) to Recycle Bin", name, size_str),
-                theme::ACCENT_SUCCESS,
-            );
-            self.invalidate();
-        } else {
-            self.set_toast(
-                format!("Could not move '{}' to Recycle Bin (in use or access denied)", name),
-                theme::ACCENT_DANGER,
-            );
-            self.invalidate();
-        }
+        let node = tree.node(node_id);
+        Some(RecycleRequest {
+            node: node_id,
+            tree_version: self.tree_version,
+            path: tree.full_path(node_id),
+            name: node.name.to_string(),
+            size: format_bytes(node.size),
+            is_dir: node.is_dir,
+        })
     }
 
-    fn action_export(&mut self) {
-        let Some(tree) = &self.tree else {
-            self.set_toast("No scan data to export yet".to_string(), theme::ACCENT_WARNING);
-            self.invalidate();
-            return;
-        };
-        let default_name = format!(
-            "stratadisk_{}.csv",
-            tree.node(self.current_dir)
-                .name
-                .replace(['\\', '/', ':', '*', '?', '"', '<', '>', '|'], "_")
-        );
-        if let Some(out_path) = save_file_dialog(self.hwnd, &default_name) {
-            match tree.export_report(&out_path, self.current_dir) {
-                Ok(()) => self.set_toast(
-                    format!("Exported report to {}", out_path),
+    fn finish_recycle(&mut self, request: RecycleRequest, outcome: RecycleOutcome) {
+        let (message, color) = match outcome {
+            RecycleOutcome::Done => {
+                if request.tree_version == self.tree_version {
+                    self.forget_node(request.node);
+                }
+                self.refresh_drives();
+                (
+                    format!("Removed '{}' ({})", request.name, request.size),
                     theme::ACCENT_SUCCESS,
-                ),
-                Err(e) => self.set_toast(format!("Export failed: {}", e), theme::ACCENT_DANGER),
+                )
             }
-            self.invalidate();
-        }
+            RecycleOutcome::Cancelled => ("Nothing was deleted".to_string(), theme::ACCENT_WARNING),
+            RecycleOutcome::PathTooLong => (
+                format!("'{}' is too deep for the Recycle Bin (path over 259 characters)", request.name),
+                theme::ACCENT_DANGER,
+            ),
+            RecycleOutcome::Failed => (
+                format!("Could not remove '{}': it is in use or access is denied", request.name),
+                theme::ACCENT_DANGER,
+            ),
+        };
+        self.set_toast(message, color);
+        self.invalidate();
     }
 
-    fn action_browse(&mut self) {
-        if let Some(folder) = browse_for_folder(self.hwnd, "Select a folder to analyze with StrataDisk") {
-            self.begin_scan(folder);
-        }
-    }
-
-    fn show_node_context_menu(&mut self, node_id: u32, client_x: i32, client_y: i32) {
-        let Some(is_dir) = self.tree.as_ref().map(|t| t.node(node_id).is_dir) else {
+    /// Drops a deleted item from the tree and leaves its folder if that was the one on screen.
+    fn forget_node(&mut self, node_id: u32) {
+        let Some(tree) = self.tree.as_mut().map(Rc::make_mut) else {
             return;
         };
-
-        unsafe {
-            let menu = CreatePopupMenu();
-            if menu.is_null() {
-                return;
-            }
-            if is_dir {
-                let s = to_wide("Zoom Into Folder");
-                AppendMenuW(menu, MF_STRING, CMD_ZOOM as usize, s.as_ptr());
-            }
-            let s_rev = to_wide("Reveal in Explorer");
-            AppendMenuW(menu, MF_STRING, CMD_REVEAL as usize, s_rev.as_ptr());
-            let s_cpy = to_wide("Copy Full Path");
-            AppendMenuW(menu, MF_STRING, CMD_COPY_PATH as usize, s_cpy.as_ptr());
-            AppendMenuW(menu, MF_SEPARATOR, 0, null());
-            let s_del = to_wide("Move to Recycle Bin...");
-            let del_flags = if node_id == 0 {
-                MF_STRING | MF_GRAYED
-            } else {
-                MF_STRING
-            };
-            AppendMenuW(menu, del_flags, CMD_RECYCLE as usize, s_del.as_ptr());
-
-            let mut pt = POINT {
-                x: client_x,
-                y: client_y,
-            };
-            ClientToScreen(self.hwnd, &mut pt);
-            let cmd = TrackPopupMenu(
-                menu,
-                TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
-                pt.x,
-                pt.y,
-                0,
-                self.hwnd,
-                null(),
-            );
-            DestroyMenu(menu);
-
-            match cmd {
-                CMD_ZOOM => self.navigate_to_dir(node_id),
-                CMD_REVEAL => self.action_reveal(node_id),
-                CMD_COPY_PATH => self.action_copy_path(node_id),
-                CMD_RECYCLE => self.action_recycle(node_id),
-                _ => {}
+        tree.mark_deleted(node_id);
+        while tree.node(self.current_dir).deleted {
+            self.current_dir = tree.node(self.current_dir).parent;
+        }
+        if self.selected_node.is_some_and(|id| tree.node(id).deleted) {
+            self.selected_node = None;
+        }
+        self.tree_version += 1;
+        if let Some(rep) = &mut self.dupes_report {
+            if let Some(t) = &self.tree {
+                rep.prune_deleted(t, self.tree_version);
             }
         }
+        self.hovered_tile = None;
+        self.hovered_group = None;
+        self.treemap_dirty = true;
     }
 
     // ---------- Layout & Rendering ----------
@@ -621,13 +723,13 @@ impl AppState {
             return;
         }
 
-        let search_lower = self.search_query.trim().to_ascii_lowercase();
+        let query = Query::parse(&self.search_query);
         self.treemap_layout = compute_treemap(
             tree,
             self.current_dir,
             metrics.treemap_inner,
             self.scale,
-            &search_lower,
+            &query,
             self.category_filter,
         );
 
@@ -637,7 +739,7 @@ impl AppState {
             let oy = metrics.treemap_inner.y;
             canvas.clear(theme::BG_BASE);
 
-            // 1. Draw nested directory group frames & headers
+            // 1. Folder frames and headers
             for grp in &self.treemap_layout.groups {
                 let local_r = RectF::new(grp.rect.x - ox, grp.rect.y - oy, grp.rect.width, grp.rect.height);
                 let local_hdr = RectF::new(
@@ -707,7 +809,7 @@ impl AppState {
                 }
             }
 
-            // 2. Draw all treemap leaf / collapsed tiles with cushion gradient & crisp labels
+            // 2. Tiles
             let filtering = self.treemap_layout.has_active_filter;
             for tile in &self.treemap_layout.tiles {
                 let lr = RectF::new(
@@ -740,7 +842,6 @@ impl AppState {
                 };
                 canvas.fill_round_gradient_v(lr, rad, top_c, bot_c);
 
-                // Crisp editorial separator hairline — no glowing rims
                 if lr.width >= dp(8.0, s) && lr.height >= dp(8.0, s) {
                     let rim_col = if filtering && tile.matches_filter {
                         theme::TEXT_PRIMARY
@@ -753,7 +854,6 @@ impl AppState {
                     canvas.stroke_round_rect(lr.inset(0.5, 0.5), rad, rim_col, rim_w);
                 }
 
-                // Draw legible tile label + size when tile has enough room
                 if lr.width >= dp(46.0, s) && lr.height >= dp(20.0, s) {
                     let label = if tile.is_aggregate {
                         format!("+{} small items", tile.aggregate_count)
@@ -789,7 +889,7 @@ impl AppState {
                             lr.width - pad_x * 2.0,
                             dp(15.0, s),
                         );
-                        // Subtle drop shadow for high readability on bright amber/emerald tiles
+                        // Shadow keeps white text readable on the amber and green tiles
                         if !filtering || tile.matches_filter {
                             canvas.draw_text(
                                 &label,
@@ -895,11 +995,12 @@ impl AppState {
                     ViewTab::Folders => self.draw_folders_view(&canvas, &metrics),
                     ViewTab::LargestFiles => self.draw_largest_files_view(&canvas, &metrics),
                     ViewTab::FileTypes => self.draw_file_types_view(&canvas, &metrics),
+                    ViewTab::Duplicates => self.draw_duplicates_view(&canvas, &metrics),
                 }
             }
 
             // Live indeterminate scanning bar along top of body while rescanning
-            if self.active_scan.is_some() {
+            if self.active_scan.is_some() || self.dupes_scanning {
                 self.draw_scanning_ribbon(&canvas, &metrics);
             }
 
@@ -917,9 +1018,20 @@ impl AppState {
             EndPaint(self.hwnd, &ps);
         }
 
+        // The layout may have moved under a still cursor (scrolling, new tab, new data)
+        if self.mouse_inside && self.update_hovered_zone() {
+            self.invalidate();
+        }
+
         // Handle automated visual QA screenshot capture once scan finishes
         if let Some(shot_path) = self.config.screenshot_path.clone() {
-            if !self.screenshot_captured && self.active_scan.is_none() && self.tree.is_some() {
+            let dupes_ready = self.active_tab != ViewTab::Duplicates
+                || (!self.dupes_scanning && self.dupes_report.is_some());
+            if !self.screenshot_captured
+                && self.active_scan.is_none()
+                && self.tree.is_some()
+                && dupes_ready
+            {
                 self.screenshot_captured = true;
                 let _ = self.frame_surface.save_bmp(&shot_path);
                 unsafe {
@@ -930,10 +1042,82 @@ impl AppState {
     }
 
     fn is_hovered_action(&self, target: &HitAction) -> bool {
-        self.hovered_zone
-            .and_then(|i| self.hit_zones.get(i))
-            .map(|z| &z.action == target)
-            .unwrap_or(false)
+        self.hovered_zone.as_ref().is_some_and(|z| &z.action == target)
+    }
+
+    /// Looks up the zone under the cursor and reports whether it changed.
+    fn update_hovered_zone(&mut self) -> bool {
+        let zone = self
+            .hit_test_zone(self.mouse_x, self.mouse_y)
+            .map(|i| self.hit_zones[i].clone());
+        let changed = zone.as_ref().map(|z| &z.action) != self.hovered_zone.as_ref().map(|z| &z.action);
+        self.hovered_zone = zone;
+        changed
+    }
+
+    /// Row ids for the Folders and Largest Files tables, filtered and sorted.
+    fn table_rows(&mut self, tree: &FsTree) -> Rc<Vec<u32>> {
+        let key = RowKey {
+            tree_version: self.tree_version,
+            tab: self.active_tab,
+            dir: self.current_dir,
+            query: self.query(),
+            category: self.category_filter,
+            sort_col: self.sort_col,
+            sort_desc: self.sort_desc,
+        };
+        if let Some((cached_key, rows)) = &self.row_cache {
+            if *cached_key == key {
+                return Rc::clone(rows);
+            }
+        }
+
+        let mut rows: Vec<u32> = if key.tab == ViewTab::Folders {
+            tree.children_of(key.dir)
+                .iter()
+                .copied()
+                .filter(|&id| {
+                    let n = tree.node(id);
+                    !n.deleted
+                        && key.category.is_none_or(|cat| n.is_dir || n.category == cat)
+                        && key.query.matches_name(tree, id)
+                })
+                .collect()
+        } else {
+            largest_matching(tree, &key.query, key.category, MAX_LARGEST)
+        };
+
+        if key.sort_col == SortCol::Name {
+            rows.sort_by_cached_key(|&id| tree.node(id).name.to_lowercase());
+        } else {
+            rows.sort_by(|&a, &b| {
+                let (na, nb) = (tree.node(a), tree.node(b));
+                match key.sort_col {
+                    SortCol::Items => (na.file_count + na.dir_count).cmp(&(nb.file_count + nb.dir_count)),
+                    SortCol::Category => na.category.label().cmp(nb.category.label()),
+                    SortCol::Modified => na.modified.cmp(&nb.modified),
+                    _ => na.size.cmp(&nb.size),
+                }
+            });
+        }
+        if key.sort_desc {
+            rows.reverse();
+        }
+
+        let rows = Rc::new(rows);
+        self.row_cache = Some((key, Rc::clone(&rows)));
+        rows
+    }
+
+    fn category_totals(&mut self, tree: &FsTree) -> [CategoryStat; 9] {
+        match self.category_cache {
+            Some((version, dir, totals)) if (version, dir) == (self.tree_version, self.current_dir) => totals,
+            _ => {
+                let totals = tree.subtree_category_totals(self.current_dir);
+                self.category_cache = Some((self.tree_version, self.current_dir, totals));
+                totals
+            }
+        }
     }
 
     fn push_zone(&mut self, rect: RectF, action: HitAction, pointer: bool, ibeam: bool) {
@@ -1218,7 +1402,7 @@ impl AppState {
             );
         } else {
             c.draw_text(
-                "Search name or .ext",
+                "Search name, .ext, >10MB",
                 txt_r,
                 self.fonts.small,
                 self.fonts.fmt_left_mid,
@@ -1284,16 +1468,23 @@ impl AppState {
             1.0,
         );
 
-        // Right-aligned 4 Segmented View Tabs
+        // Right-aligned 5 Segmented View Tabs
         let tabs = [
             ViewTab::Treemap,
             ViewTab::Folders,
             ViewTab::LargestFiles,
             ViewTab::FileTypes,
+            ViewTab::Duplicates,
         ];
         let tab_h = dp(28.0, s);
         let tab_y = m.nav_bar.y + (m.nav_bar.height - tab_h) * 0.5;
-        let tab_widths = [dp(84.0, s), dp(78.0, s), dp(106.0, s), dp(86.0, s)];
+        let tab_widths = [
+            dp(80.0, s),
+            dp(72.0, s),
+            dp(100.0, s),
+            dp(82.0, s),
+            dp(86.0, s),
+        ];
         let track_pad = dp(3.0, s);
         let total_tabs_w: f32 = tab_widths.iter().sum::<f32>() + track_pad * 2.0;
         let track_x = m.nav_bar.width - dp(14.0, s) - total_tabs_w;
@@ -1524,7 +1715,7 @@ impl AppState {
         let pad = dp(22.0, s);
         c.draw_app_logo(card.x + pad, card.y + pad, dp(34.0, s));
         c.draw_text(
-            "Parallel NTFS / Win32 Scan in Progress",
+            "Scanning...",
             RectF::new(
                 card.x + pad + dp(46.0, s),
                 card.y + pad,
@@ -1593,7 +1784,7 @@ impl AppState {
         c.fill_round_rect(RectF::new(cx, bar_r.y, chunk_w, bar_r.height), dp(3.0, s), theme::ACCENT_PRIMARY);
 
         let foot = format!(
-            "Throughput: {} files/sec  •  Multi-threaded FindFirstFileExW",
+            "{} files per second",
             format_count(rate)
         );
         c.draw_text(
@@ -1614,7 +1805,7 @@ impl AppState {
 
         let has_tiles = !self.treemap_layout.tiles.is_empty();
         if has_tiles {
-            // Instant 0.1ms blit of cached treemap bitmap!
+            // The treemap itself only changes with its layout; hover and selection are drawn on top
             self.treemap_surface.blit_to(
                 self.frame_surface.hdc,
                 m.treemap_inner.x.round() as i32,
@@ -1648,7 +1839,11 @@ impl AppState {
             }
         } else {
             c.draw_text(
-                "This folder contains no non-empty files",
+                if self.tree.is_some() {
+                    "This folder contains no non-empty files"
+                } else {
+                    "Nothing scanned yet. Pick a drive, browse, or drop a folder here."
+                },
                 m.treemap_inner,
                 self.fonts.heading,
                 self.fonts.fmt_center_mid,
@@ -1796,7 +1991,7 @@ impl AppState {
                 cat_col,
             );
 
-            // 2x2 Mini Stat Grid — adapts smoothly if viewport is short
+            // 2x2 Mini Stat Grid \u{2014} adapts smoothly if viewport is short
             let gy = by + dp(12.0, s);
             let act_h = dp(26.0, s);
             let act_y = card1.bottom() - act_h - dp(10.0, s);
@@ -1925,7 +2120,7 @@ impl AppState {
                 self.push_zone(clr_r, act, true, false);
             }
 
-            let totals = tree.subtree_category_totals(self.current_dir);
+            let totals = self.category_totals(&tree);
             let mut ranked: Vec<(FileCategory, u64, u64)> = FileCategory::ALL
                 .iter()
                 .map(|&cat| {
@@ -2004,43 +2199,8 @@ impl AppState {
             return;
         };
 
-        let search_lower = self.search_query.trim().to_ascii_lowercase();
         let parent_size = tree.node(self.current_dir).size.max(1);
-
-        let mut rows: Vec<u32> = tree
-            .children_of(self.current_dir)
-            .iter()
-            .copied()
-            .filter(|&cid| {
-                let n = tree.node(cid);
-                if n.deleted {
-                    return false;
-                }
-                if let Some(cat) = self.category_filter {
-                    if !n.is_dir && n.category != cat {
-                        return false;
-                    }
-                }
-                if !search_lower.is_empty() && !n.name.to_ascii_lowercase().contains(&search_lower) {
-                    return false;
-                }
-                true
-            })
-            .collect();
-
-        rows.sort_unstable_by(|&a, &b| {
-            let na = tree.node(a);
-            let nb = tree.node(b);
-            let ord = match self.sort_col {
-                SortCol::Name => na.name.to_ascii_lowercase().cmp(&nb.name.to_ascii_lowercase()),
-                SortCol::Size => na.size.cmp(&nb.size),
-                SortCol::Items => (na.file_count + na.dir_count).cmp(&(nb.file_count + nb.dir_count)),
-                SortCol::Category => na.category.label().cmp(nb.category.label()),
-                SortCol::Modified => na.modified.cmp(&nb.modified),
-                SortCol::AvgSize => na.size.cmp(&nb.size),
-            };
-            if self.sort_desc { ord.reverse() } else { ord }
-        });
+        let rows = self.table_rows(&tree);
 
         let sb_w = dp(12.0, s);
         let table_w = panel.width - sb_w - dp(4.0, s);
@@ -2050,7 +2210,7 @@ impl AppState {
         c.fill_rect(hdr_r, theme::BG_CHROME);
         c.draw_line(panel.x, hdr_r.bottom(), panel.right(), hdr_r.bottom(), theme::BORDER_SUBTLE, 1.0);
 
-        // Column layout — compute right-hand columns first so Modified is never clipped at any DPI
+        // Column layout \u{2014} compute right-hand columns first so Modified is never clipped at any DPI
         let c_size = dp(98.0, s);
         let c_share = dp(138.0, s);
         let c_items = dp(90.0, s);
@@ -2354,49 +2514,8 @@ impl AppState {
             return;
         };
 
-        let search_lower = self.search_query.trim().to_ascii_lowercase();
         let total_size = tree.node(0).size.max(1);
-        let mut rows: Vec<u32> = tree
-            .largest_files
-            .iter()
-            .copied()
-            .filter(|&fid| {
-                let n = tree.node(fid);
-                if n.deleted {
-                    return false;
-                }
-                if let Some(cat) = self.category_filter {
-                    if n.category != cat {
-                        return false;
-                    }
-                }
-                if !search_lower.is_empty() {
-                    let q = search_lower.trim_start_matches('.');
-                    let name_hit = n.name.to_ascii_lowercase().contains(&search_lower);
-                    let ext_hit = !n.ext.is_empty() && n.ext.as_ref() == q;
-                    let path_hit = tree
-                        .full_path(fid)
-                        .to_ascii_lowercase()
-                        .contains(&search_lower);
-                    if !name_hit && !ext_hit && !path_hit {
-                        return false;
-                    }
-                }
-                true
-            })
-            .collect();
-
-        rows.sort_unstable_by(|&a, &b| {
-            let na = tree.node(a);
-            let nb = tree.node(b);
-            let ord = match self.sort_col {
-                SortCol::Name => na.name.to_ascii_lowercase().cmp(&nb.name.to_ascii_lowercase()),
-                SortCol::Category => na.category.label().cmp(nb.category.label()),
-                SortCol::Modified => na.modified.cmp(&nb.modified),
-                _ => na.size.cmp(&nb.size),
-            };
-            if self.sort_desc { ord.reverse() } else { ord }
-        });
+        let rows = self.table_rows(&tree);
 
         let sb_w = dp(12.0, s);
         let table_w = panel.width - sb_w - dp(4.0, s);
@@ -2477,8 +2596,9 @@ impl AppState {
         );
 
         let max_file_size = rows
-            .first()
+            .iter()
             .map(|&id| tree.node(id).size)
+            .max()
             .unwrap_or(1)
             .max(1);
 
@@ -2640,7 +2760,7 @@ impl AppState {
         let total_bytes = tree.node(0).size.max(1);
         c.draw_text(
             &format!(
-                "Storage composition  •  {} across {} extensions",
+                "Storage composition  \u{2022}  {} across {} extensions",
                 format_bytes(tree.node(0).size),
                 format_count(tree.ext_stats.len() as u64)
             ),
@@ -2716,7 +2836,7 @@ impl AppState {
         c.fill_round_rect(panel, dp(10.0, s), theme::BG_SURFACE);
         c.stroke_round_rect(panel, dp(10.0, s), theme::BORDER_SUBTLE, 1.0);
 
-        let search_lower = self.search_query.trim().to_ascii_lowercase();
+        let search_lower = self.search_query.trim().to_lowercase();
         let mut rows: Vec<_> = tree
             .ext_stats
             .iter()
@@ -2726,7 +2846,7 @@ impl AppState {
                         return false;
                     }
                 }
-                if !search_lower.is_empty() && !st.ext.to_ascii_lowercase().contains(&search_lower) {
+                if !contains_ci(&st.ext, &search_lower) {
                     return false;
                 }
                 true
@@ -2823,7 +2943,7 @@ impl AppState {
             rows.len() as f32 * row_h,
         );
 
-        let max_ext_bytes = rows.first().map(|r| r.bytes).unwrap_or(1).max(1);
+        let max_ext_bytes = rows.iter().map(|r| r.bytes).max().unwrap_or(1).max(1);
 
         c.set_clip(list_r);
         let first_row = (self.scroll_y / row_h).floor().max(0.0) as usize;
@@ -2929,6 +3049,354 @@ impl AppState {
         self.draw_scrollbar(c);
     }
 
+    fn draw_duplicates_view(&mut self, c: &Canvas, m: &LayoutMetrics) {
+        let s = self.scale;
+        let Some(tree) = self.tree.clone() else {
+            return;
+        };
+
+        // Top Summary Card
+        let sum_h = dp(76.0, s);
+        let sum_r = RectF::new(m.pad, m.body.y + m.pad, m.body.width - m.pad * 2.0, sum_h);
+        c.fill_round_rect(sum_r, dp(10.0, s), theme::BG_SURFACE);
+        c.stroke_round_rect(sum_r, dp(10.0, s), theme::BORDER_SUBTLE, 1.0);
+
+        let pad = dp(16.0, s);
+        let btn_w = dp(128.0, s);
+        let btn_h = dp(30.0, s);
+        let btn_r = RectF::new(
+            sum_r.right() - pad - btn_w,
+            sum_r.y + (sum_r.height - btn_h) * 0.5,
+            btn_w,
+            btn_h,
+        );
+        self.draw_button(
+            c,
+            btn_r,
+            if self.dupes_scanning { "Hashing..." } else { "Rescan Dupes" },
+            &HitAction::RescanDupes,
+            !self.dupes_scanning,
+            false,
+        );
+
+        let stats_w = (sum_r.width - pad * 2.0 - btn_w - dp(16.0, s)).max(200.0);
+        let col_w = stats_w / 4.0;
+        let (wasted_s, groups_s, copies_s, meta_s) = if let Some(rep) = &self.dupes_report {
+            (
+                format_bytes(rep.wasted_bytes),
+                format_count(rep.groups.len() as u64),
+                format_count(rep.redundant_files as u64),
+                format!("{} hashed in {}", format_count(rep.hashed_files as u64), format_duration_ms(rep.duration_ms)),
+            )
+        } else {
+            (
+                String::from("\u{2014}"),
+                String::from("\u{2014}"),
+                String::from("\u{2014}"),
+                String::from("Verifying exact SHA-256 matches..."),
+            )
+        };
+
+        let kpis = [
+            ("Reclaimable space", wasted_s, theme::ACCENT_PRIMARY),
+            ("Duplicate groups", groups_s, theme::TEXT_PRIMARY),
+            ("Redundant copies", copies_s, theme::TEXT_PRIMARY),
+            ("SHA-256 verification", meta_s, theme::TEXT_SECONDARY),
+        ];
+        for (i, (lbl, val, col)) in kpis.iter().enumerate() {
+            let kx = sum_r.x + pad + i as f32 * col_w;
+            c.draw_text(
+                lbl,
+                RectF::new(kx, sum_r.y + dp(12.0, s), col_w - dp(12.0, s), dp(16.0, s)),
+                self.fonts.small,
+                self.fonts.fmt_left_mid,
+                theme::TEXT_MUTED,
+            );
+            c.draw_text(
+                val,
+                RectF::new(kx, sum_r.y + dp(32.0, s), col_w - dp(12.0, s), dp(26.0, s)),
+                if i < 3 { self.fonts.title } else { self.fonts.small_bold },
+                self.fonts.fmt_left_mid,
+                *col,
+            );
+        }
+
+        // Split Body: Left = Duplicate Groups table, Right = Copies Inspector
+        let content_y = sum_r.bottom() + dp(10.0, s);
+        let content_h = (m.body.bottom() - m.pad - content_y).max(100.0);
+        let side_w = dp(352.0, s).min(m.body.width * 0.36).max(dp(268.0, s));
+        let table_p = RectF::new(
+            m.pad,
+            content_y,
+            (m.body.width - side_w - m.pad * 3.0).max(220.0),
+            content_h,
+        );
+        let side_p = RectF::new(table_p.right() + m.pad, content_y, side_w, content_h);
+
+        c.fill_round_rect(table_p, dp(10.0, s), theme::BG_SURFACE);
+        c.stroke_round_rect(table_p, dp(10.0, s), theme::BORDER_SUBTLE, 1.0);
+
+        let query = self.query();
+        let cat_filter = self.category_filter;
+        let groups: Vec<(usize, crate::dupes::DuplicateGroup)> = self
+            .dupes_report
+            .as_ref()
+            .map(|rep| {
+                rep.groups
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, g)| {
+                        if let Some(cat) = cat_filter {
+                            if g.category != cat {
+                                return false;
+                            }
+                        }
+                        if query.is_any() {
+                            return true;
+                        }
+                        g.nodes.iter().any(|&nid| query.matches_path(&tree, nid))
+                    })
+                    .map(|(i, g)| (i, g.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let sb_w = dp(12.0, s);
+        let tw = table_p.width - sb_w - dp(4.0, s);
+        let hdr_h = dp(34.0, s);
+        let row_h = dp(34.0, s);
+        let hdr_r = RectF::new(table_p.x + 1.0, table_p.y + 1.0, table_p.width - 2.0, hdr_h);
+        c.fill_rect(hdr_r, theme::BG_CHROME);
+        c.draw_line(table_p.x, hdr_r.bottom(), table_p.right(), hdr_r.bottom(), theme::BORDER_SUBTLE, 1.0);
+
+        let c_wasted = dp(96.0, s);
+        let c_size = dp(88.0, s);
+        let c_copies = dp(64.0, s);
+        let c_sha = dp(116.0, s);
+        let c_name = (tw - c_wasted - c_size - c_copies - c_sha - dp(16.0, s)).max(dp(140.0, s));
+
+        let mut hx = table_p.x + dp(10.0, s);
+        for (lbl, cw, right) in [
+            ("Duplicate File", c_name, false),
+            ("Copies", c_copies, true),
+            ("File Size", c_size, true),
+            ("Wasted", c_wasted, true),
+            ("SHA-256", c_sha, true),
+        ] {
+            c.draw_text(
+                lbl,
+                RectF::new(hx, hdr_r.y, cw - dp(8.0, s), hdr_h),
+                self.fonts.small_bold,
+                if right { self.fonts.fmt_right_mid } else { self.fonts.fmt_left_mid },
+                theme::TEXT_SECONDARY,
+            );
+            hx += cw;
+        }
+
+        let list_r = RectF::new(
+            table_p.x + 1.0,
+            hdr_r.bottom() + 1.0,
+            tw,
+            (table_p.bottom() - hdr_r.bottom() - 2.0).max(10.0),
+        );
+        self.update_scroll_metrics(
+            list_r,
+            table_p.right() - sb_w - dp(2.0, s),
+            sb_w,
+            groups.len() as f32 * row_h,
+        );
+
+        let active_orig_idx = self
+            .selected_dupe_group
+            .filter(|sel| groups.iter().any(|(idx, _)| idx == sel))
+            .or_else(|| groups.first().map(|(idx, _)| *idx));
+
+        c.set_clip(list_r);
+        let first_row = (self.scroll_y / row_h).floor().max(0.0) as usize;
+        let visible = (list_r.height / row_h).ceil() as usize + 2;
+
+        for (i, (orig_idx, g)) in groups.iter().enumerate().skip(first_row).take(visible) {
+            let y = list_r.y + i as f32 * row_h - self.scroll_y;
+            let rr = RectF::new(list_r.x, y, list_r.width, row_h);
+            let act = HitAction::DupeGroupRow(*orig_idx);
+            let selected = active_orig_idx == Some(*orig_idx);
+            let hovered = self.is_hovered_action(&act);
+
+            let bg = if selected {
+                theme::BG_SELECTED
+            } else if hovered {
+                theme::BG_ELEVATED
+            } else if i % 2 == 1 {
+                theme::BG_SURFACE_ALT
+            } else {
+                theme::BG_SURFACE
+            };
+            c.fill_rect(rr, bg);
+
+            let sample_node = tree.node(g.nodes[0]);
+            let mut x = table_p.x + dp(10.0, s);
+            c.draw_file_icon(x, y + dp(9.5, s), dp(14.0, s), g.category.accent());
+            c.draw_text(
+                &sample_node.name,
+                RectF::new(x + dp(20.0, s), y, c_name - dp(26.0, s), row_h),
+                self.fonts.body_bold,
+                self.fonts.fmt_left_mid,
+                theme::TEXT_PRIMARY,
+            );
+            x += c_name;
+
+            c.draw_text(
+                &format!("{}x", g.nodes.len()),
+                RectF::new(x, y, c_copies - dp(8.0, s), row_h),
+                self.fonts.mono_bold,
+                self.fonts.fmt_right_mid,
+                theme::TEXT_SECONDARY,
+            );
+            x += c_copies;
+
+            c.draw_text(
+                &format_bytes(g.size),
+                RectF::new(x, y, c_size - dp(8.0, s), row_h),
+                self.fonts.mono,
+                self.fonts.fmt_right_mid,
+                theme::TEXT_SECONDARY,
+            );
+            x += c_size;
+
+            c.draw_text(
+                &format_bytes(g.wasted_bytes()),
+                RectF::new(x, y, c_wasted - dp(8.0, s), row_h),
+                self.fonts.mono_bold,
+                self.fonts.fmt_right_mid,
+                theme::ACCENT_PRIMARY,
+            );
+            x += c_wasted;
+
+            let sha_short = &g.sha256[..g.sha256.len().min(12)];
+            c.draw_text(
+                sha_short,
+                RectF::new(x, y, c_sha - dp(10.0, s), row_h),
+                self.fonts.mono,
+                self.fonts.fmt_right_mid,
+                theme::TEXT_MUTED,
+            );
+
+            let y0 = rr.y.max(list_r.y);
+            let y1 = rr.bottom().min(list_r.bottom());
+            if y1 > y0 {
+                self.push_zone(RectF::new(rr.x, y0, rr.width, y1 - y0), act, true, false);
+            }
+        }
+        c.reset_clip();
+
+        if groups.is_empty() {
+            let empty_msg = if self.dupes_scanning {
+                "Scanning exact SHA-256 duplicates..."
+            } else {
+                "No exact duplicate files found"
+            };
+            c.draw_text(
+                empty_msg,
+                list_r,
+                self.fonts.heading,
+                self.fonts.fmt_center_mid,
+                theme::TEXT_MUTED,
+            );
+        }
+        self.draw_scrollbar(c);
+
+        // Right Inspector: Exact Copies in Selected Group
+        c.fill_round_rect(side_p, dp(10.0, s), theme::BG_SURFACE);
+        c.stroke_round_rect(side_p, dp(10.0, s), theme::BORDER_SUBTLE, 1.0);
+        let sp = dp(14.0, s);
+        c.draw_text(
+            "Verified copies",
+            RectF::new(side_p.x + sp, side_p.y + dp(12.0, s), side_p.width - sp * 2.0, dp(16.0, s)),
+            self.fonts.small_bold,
+            self.fonts.fmt_left_mid,
+            theme::TEXT_SECONDARY,
+        );
+
+        let sel_group = active_orig_idx.and_then(|oi| {
+            groups.iter().find(|(idx, _)| *idx == oi).map(|(_, g)| g.clone())
+        });
+        if let Some(g) = sel_group {
+            let w = side_p.width - sp * 2.0;
+            let mut y = side_p.y + dp(34.0, s);
+            c.draw_text(
+                &format!("{}  \u{2022}  {} copies  ({} wasted)", format_bytes(g.size), g.nodes.len(), format_bytes(g.wasted_bytes())),
+                RectF::new(side_p.x + sp, y, w, dp(18.0, s)),
+                self.fonts.small_bold,
+                self.fonts.fmt_left_mid,
+                theme::TEXT_PRIMARY,
+            );
+            y += dp(20.0, s);
+            c.draw_text(
+                &format!("SHA-256: {}", g.sha256),
+                RectF::new(side_p.x + sp, y, w, dp(16.0, s)),
+                self.fonts.tiny,
+                self.fonts.fmt_left_mid,
+                theme::TEXT_MUTED,
+            );
+            y += dp(24.0, s);
+
+            let card_h = dp(68.0, s);
+            for (ci, &nid) in g.nodes.iter().enumerate() {
+                if y + card_h > side_p.bottom() - dp(10.0, s) {
+                    break;
+                }
+                let node = tree.node(nid);
+                let full_p = tree.full_path(nid);
+                let cr = RectF::new(side_p.x + sp, y, w, card_h);
+                c.fill_round_rect(cr, dp(8.0, s), theme::BG_BASE);
+                c.stroke_round_rect(cr, dp(8.0, s), theme::BORDER_SUBTLE, 1.0);
+
+                // Tag: Original vs Copy
+                let tag_lbl = if ci == 0 { "Original" } else { "Copy" };
+                let tag_col = if ci == 0 { theme::ACCENT_SUCCESS } else { theme::ACCENT_PRIMARY };
+                let tag_r = RectF::new(cr.x + dp(8.0, s), cr.y + dp(7.0, s), dp(54.0, s), dp(17.0, s));
+                c.fill_round_rect(tag_r, dp(4.0, s), with_alpha(tag_col, 28));
+                c.draw_text(tag_lbl, tag_r, self.fonts.tiny, self.fonts.fmt_center_mid, tag_col);
+
+                c.draw_text(
+                    &node.name,
+                    RectF::new(tag_r.right() + dp(7.0, s), cr.y + dp(6.0, s), cr.width - dp(76.0, s), dp(18.0, s)),
+                    self.fonts.small_bold,
+                    self.fonts.fmt_left_mid,
+                    theme::TEXT_PRIMARY,
+                );
+                c.draw_text(
+                    &full_p,
+                    RectF::new(cr.x + dp(8.0, s), cr.y + dp(26.0, s), cr.width - dp(16.0, s), dp(15.0, s)),
+                    self.fonts.tiny,
+                    self.fonts.fmt_path_mid,
+                    theme::TEXT_MUTED,
+                );
+
+                // Inline per-copy actions: Reveal | Copy | Recycle
+                let ay = cr.bottom() - dp(24.0, s);
+                let ah = dp(20.0, s);
+                let bw = dp(58.0, s);
+                let mut ax = cr.x + dp(8.0, s);
+                self.draw_button(c, RectF::new(ax, ay, bw, ah), "Reveal", &HitAction::ActionReveal(nid), false, false);
+                ax += bw + dp(6.0, s);
+                self.draw_button(c, RectF::new(ax, ay, bw, ah), "Copy", &HitAction::ActionCopy(nid), false, false);
+                ax += bw + dp(6.0, s);
+                self.draw_button(c, RectF::new(ax, ay, dp(64.0, s), ah), "Recycle", &HitAction::ActionRecycle(nid), false, ci > 0);
+
+                y += card_h + dp(8.0, s);
+            }
+        } else {
+            c.draw_text(
+                "Select a duplicate group to compare and reclaim copies",
+                RectF::new(side_p.x + sp, side_p.y + dp(40.0, s), side_p.width - sp * 2.0, dp(36.0, s)),
+                self.fonts.small,
+                self.fonts.fmt_left_mid,
+                theme::TEXT_MUTED,
+            );
+        }
+    }
+
     fn update_scroll_metrics(&mut self, list_r: RectF, sb_x: f32, sb_w: f32, content_h: f32) {
         let max_scroll = (content_h - list_r.height).max(0.0);
         self.scroll_y = self.scroll_y.clamp(0.0, max_scroll);
@@ -2983,11 +3451,11 @@ impl AppState {
                 let cur_size = tree.node(self.current_dir).size.max(1);
                 if tile.is_aggregate {
                     (
-                        format!("{} smaller items aggregated", tile.aggregate_count),
-                        String::from("Switch to Folders view to inspect individual tiny items"),
+                        format!("{} smaller items", tile.aggregate_count),
+                        String::from("Open the Folders view to see each of them"),
                         format_bytes(tile.size),
                         format_percent(tile.size, cur_size),
-                        String::from("Sub-pixel tiles combined for clarity"),
+                        String::from("Too small to draw one by one"),
                         theme::TEXT_SECONDARY,
                     )
                 } else {
@@ -2995,13 +3463,13 @@ impl AppState {
                     let rel = tree.relative_path(tile.node_id, self.current_dir);
                     let extra = if n.is_dir {
                         format!(
-                            "{} files  •  {} folders  •  Dbl-click to zoom",
+                            "{} files  \u{2022}  {} folders  \u{2022}  Dbl-click to zoom",
                             format_count(n.file_count),
                             format_count(n.dir_count)
                         )
                     } else {
                         format!(
-                            "{}  •  {}  •  Dbl-click to reveal",
+                            "{}  \u{2022}  {}  \u{2022}  Dbl-click to reveal",
                             n.category.label(),
                             format_filetime_local(n.modified)
                         )
@@ -3028,7 +3496,7 @@ impl AppState {
                     format_bytes(n.size),
                     format_percent(n.size, cur_size),
                     format!(
-                        "{} files  •  {} folders  •  Click header to zoom in",
+                        "{} files  \u{2022}  {} folders  \u{2022}  Click header to zoom in",
                         format_count(n.file_count),
                         format_count(n.dir_count)
                     ),
@@ -3136,7 +3604,7 @@ impl AppState {
             let d = scan.dirs_scanned.load(Ordering::Relaxed);
             let b = scan.bytes_scanned.load(Ordering::Relaxed);
             let status = format!(
-                "Scanning {}  •  {} files  •  {} folders  •  {}",
+                "Scanning {}  \u{2022}  {} files  \u{2022}  {} folders  \u{2022}  {}",
                 scan.target_path,
                 format_count(f),
                 format_count(d),
@@ -3152,7 +3620,7 @@ impl AppState {
         } else if let Some(tree) = &self.tree {
             let cur = tree.node(self.current_dir);
             let mut summary = format!(
-                "{}  •  {} files  •  {} folders  •  {}  •  Scanned in {}",
+                "{}  \u{2022}  {} files  \u{2022}  {} folders  \u{2022}  {}  \u{2022}  Scanned in {}",
                 tree.full_path(self.current_dir),
                 format_count(cur.file_count),
                 format_count(cur.dir_count),
@@ -3160,11 +3628,11 @@ impl AppState {
                 format_duration_ms(tree.scan_duration_ms)
             );
             if tree.errors_skipped > 0 {
-                summary.push_str(&format!("  ({} protected skipped)", tree.errors_skipped));
+                summary.push_str(&format!("  \u{2022}  {} unreadable folder(s)", tree.errors_skipped));
             }
             if self.active_tab == ViewTab::Treemap && self.treemap_layout.has_active_filter {
                 summary.push_str(&format!(
-                    "  •  Filter: {} tiles highlighted",
+                    "  \u{2022}  Filter: {} tiles highlighted",
                     self.treemap_layout.matched_tile_count
                 ));
             }
@@ -3177,7 +3645,7 @@ impl AppState {
             );
         }
 
-        let hints = "Dbl-Click: Zoom / Reveal  •  Right-Click: Actions  •  Backspace: Up  •  Drop any folder";
+        let hints = "Dbl-Click: Zoom / Reveal  \u{2022}  Right-Click: Actions  \u{2022}  Backspace: Up  \u{2022}  Drop any folder";
         c.draw_text(
             hints,
             RectF::new(
@@ -3228,9 +3696,7 @@ impl AppState {
             return;
         }
 
-        let new_zone = self.hit_test_zone(x, y);
-        let mut need_repaint = new_zone != self.hovered_zone;
-        self.hovered_zone = new_zone;
+        let mut need_repaint = self.update_hovered_zone();
 
         if self.active_tab == ViewTab::Treemap {
             let new_group = self.treemap_layout.hit_test_group_header(x, y);
@@ -3244,7 +3710,7 @@ impl AppState {
                 self.hovered_group = new_group;
                 need_repaint = true;
             } else if new_tile.is_some() || new_group.is_some() {
-                // Smooth floating tooltip follows cursor
+                // The tooltip follows the cursor
                 need_repaint = true;
             }
         }
@@ -3259,13 +3725,13 @@ impl AppState {
         self.hovered_tile = None;
         self.hovered_group = None;
         self.hovered_zone = None;
-        self.dragging_scroll = false;
         self.invalidate();
     }
 
     fn on_left_down(&mut self, x: f32, y: f32) {
         self.mouse_x = x;
         self.mouse_y = y;
+        self.click_navigated = false;
 
         if let Some(zi) = self.hit_test_zone(x, y) {
             let action = self.hit_zones[zi].action.clone();
@@ -3280,27 +3746,22 @@ impl AppState {
                         self.begin_scan(d.root);
                     }
                 }
-                HitAction::Browse => self.action_browse(),
+                HitAction::Browse => self.deferred = Some(Deferred::Browse),
                 HitAction::RescanOrCancel => {
                     if self.active_scan.is_some() {
                         self.cancel_scan();
-                    } else if let Some(root) = self.tree.as_ref().map(|t| t.root_path.clone()) {
-                        self.begin_scan(root);
+                    } else {
+                        self.rescan();
                     }
                 }
-                HitAction::Export => self.action_export(),
+                HitAction::Export => self.deferred = Some(Deferred::Export),
                 HitAction::SearchBox => {
                     self.search_focused = true;
                     self.anim_started = Instant::now();
                     self.sync_timer();
                     self.invalidate();
                 }
-                HitAction::SearchClear => {
-                    self.search_query.clear();
-                    self.treemap_dirty = true;
-                    self.scroll_y = 0.0;
-                    self.invalidate();
-                }
+                HitAction::SearchClear => self.set_search(String::new()),
                 HitAction::NavUp => self.navigate_up(),
                 HitAction::Breadcrumb(nid) => self.navigate_to_dir(nid),
                 HitAction::Tab(tab) => self.switch_tab(tab),
@@ -3317,7 +3778,7 @@ impl AppState {
                 HitAction::ActionZoom(nid) => self.navigate_to_dir(nid),
                 HitAction::ActionReveal(nid) => self.action_reveal(nid),
                 HitAction::ActionCopy(nid) => self.action_copy_path(nid),
-                HitAction::ActionRecycle(nid) => self.action_recycle(nid),
+                HitAction::ActionRecycle(nid) => self.deferred = Some(Deferred::Recycle(nid)),
                 HitAction::SortHeader(col) => {
                     if self.sort_col == col {
                         self.sort_desc = !self.sort_desc;
@@ -3333,17 +3794,24 @@ impl AppState {
                     self.invalidate();
                 }
                 HitAction::TableExtRow(ext) => {
-                    if ext == "(no ext)" {
-                        self.search_query.clear();
-                    } else {
-                        self.search_query = ext;
-                    }
                     self.category_filter = None;
-                    self.treemap_dirty = true;
+                    self.set_search(ext);
                     self.switch_tab(ViewTab::LargestFiles);
+                }
+                HitAction::DupeGroupRow(idx) => {
+                    self.selected_dupe_group = Some(idx);
+                    self.invalidate();
+                }
+                HitAction::RescanDupes => {
+                    self.dupes_report = None;
+                    self.start_dupes_scan();
                 }
                 HitAction::ScrollbarTrack => {
                     if self.scroll_info.max_scroll > 0.5 {
+                        // Keep receiving moves while the button is down, even outside the window
+                        unsafe {
+                            SetCapture(self.hwnd);
+                        }
                         if self.scroll_info.thumb.contains(x, y) {
                             self.dragging_scroll = true;
                             self.drag_scroll_offset = y - self.scroll_info.thumb.y;
@@ -3370,6 +3838,7 @@ impl AppState {
         if self.active_tab == ViewTab::Treemap {
             if let Some(gid) = self.treemap_layout.hit_test_group_header(x, y) {
                 self.navigate_to_dir(gid);
+                self.click_navigated = true;
                 return;
             }
             if let Some(ti) = self.treemap_layout.hit_test_tile(x, y) {
@@ -3385,74 +3854,73 @@ impl AppState {
     fn on_left_up(&mut self) {
         if self.dragging_scroll {
             self.dragging_scroll = false;
+            unsafe {
+                ReleaseCapture();
+            }
             self.invalidate();
         }
     }
 
     fn on_left_dblclk(&mut self, x: f32, y: f32) {
+        if self.click_navigated {
+            self.click_navigated = false;
+            return;
+        }
         if let Some(zi) = self.hit_test_zone(x, y) {
-            if let HitAction::TableNodeRow(nid) = self.hit_zones[zi].action {
-                let is_dir = self
-                    .tree
-                    .as_ref()
-                    .map(|t| t.node(nid).is_dir)
-                    .unwrap_or(false);
-                if is_dir {
-                    self.navigate_to_dir(nid);
-                } else {
-                    self.action_reveal(nid);
-                }
-                return;
+            match self.hit_zones[zi].action {
+                HitAction::TableNodeRow(nid) => self.open_node(nid),
+                // Windows reports the second of two quick clicks as a double-click; these controls
+                // are clicked repeatedly, so it has to count as a click.
+                HitAction::NavUp
+                | HitAction::SortHeader(_)
+                | HitAction::ScrollbarTrack
+                | HitAction::SearchBox => self.on_left_down(x, y),
+                _ => {}
             }
+            return;
         }
 
         if self.active_tab == ViewTab::Treemap {
-            if let Some(gid) = self.treemap_layout.hit_test_group_header(x, y) {
-                self.navigate_to_dir(gid);
-                return;
-            }
             if let Some(ti) = self.treemap_layout.hit_test_tile(x, y) {
-                let tile = self.treemap_layout.tiles[ti].clone();
+                let tile = &self.treemap_layout.tiles[ti];
                 if !tile.is_aggregate {
-                    if tile.is_dir {
-                        self.navigate_to_dir(tile.node_id);
-                    } else if tile.top_child_id != tile.node_id && tile.top_child_id != u32::MAX {
-                        // Zoom into the enclosing top folder if double-clicking a nested file, or reveal?
-                        // Revealing the exact file in Explorer is super direct & expected!
-                        self.action_reveal(tile.node_id);
-                    } else {
-                        self.action_reveal(tile.node_id);
-                    }
+                    self.open_node(tile.node_id);
                 }
             }
         }
     }
 
+    /// Double-click action: enter a folder, or show a file in Explorer.
+    fn open_node(&mut self, node_id: u32) {
+        let is_dir = self.tree.as_ref().is_some_and(|t| t.node(node_id).is_dir);
+        if is_dir {
+            self.navigate_to_dir(node_id);
+        } else {
+            self.action_reveal(node_id);
+        }
+    }
+
+    fn open_node_menu(&mut self, node: u32, x: i32, y: i32) {
+        self.selected_node = Some(node);
+        self.deferred = Some(Deferred::NodeMenu { node, x, y });
+        self.invalidate();
+    }
+
     fn on_right_up(&mut self, x: i32, y: i32) {
-        let fx = x as f32;
-        let fy = y as f32;
+        let (fx, fy) = (x as f32, y as f32);
         if let Some(zi) = self.hit_test_zone(fx, fy) {
             if let HitAction::TableNodeRow(nid) = self.hit_zones[zi].action {
-                self.selected_node = Some(nid);
-                self.invalidate();
-                self.show_node_context_menu(nid, x, y);
+                self.open_node_menu(nid, x, y);
                 return;
             }
         }
         if self.active_tab == ViewTab::Treemap {
             if let Some(gid) = self.treemap_layout.hit_test_group_header(fx, fy) {
-                self.selected_node = Some(gid);
-                self.invalidate();
-                self.show_node_context_menu(gid, x, y);
-                return;
-            }
-            if let Some(ti) = self.treemap_layout.hit_test_tile(fx, fy) {
+                self.open_node_menu(gid, x, y);
+            } else if let Some(ti) = self.treemap_layout.hit_test_tile(fx, fy) {
                 let tile = &self.treemap_layout.tiles[ti];
                 if !tile.is_aggregate {
-                    let nid = tile.node_id;
-                    self.selected_node = Some(nid);
-                    self.invalidate();
-                    self.show_node_context_menu(nid, x, y);
+                    self.open_node_menu(tile.node_id, x, y);
                 }
             }
         }
@@ -3483,7 +3951,7 @@ impl AppState {
                 }
                 0x4F => {
                     // Ctrl+O -> browse folder
-                    self.action_browse();
+                    self.deferred = Some(Deferred::Browse);
                     return;
                 }
                 0x43 => {
@@ -3503,10 +3971,7 @@ impl AppState {
                                 .filter(|c| !c.is_control())
                                 .take(64)
                                 .collect();
-                            self.search_query.push_str(&clean);
-                            self.treemap_dirty = true;
-                            self.scroll_y = 0.0;
-                            self.invalidate();
+                            self.set_search(format!("{}{}", self.search_query, clean));
                         }
                         return;
                     }
@@ -3524,14 +3989,12 @@ impl AppState {
             match vk {
                 VK_ESCAPE => {
                     if !self.search_query.is_empty() {
-                        self.search_query.clear();
-                        self.treemap_dirty = true;
-                        self.scroll_y = 0.0;
+                        self.set_search(String::new());
                     } else {
                         self.search_focused = false;
                         self.sync_timer();
+                        self.invalidate();
                     }
-                    self.invalidate();
                 }
                 VK_RETURN => {
                     self.search_focused = false;
@@ -3539,11 +4002,9 @@ impl AppState {
                     self.invalidate();
                 }
                 VK_BACK => {
-                    if self.search_query.pop().is_some() {
-                        self.treemap_dirty = true;
-                        self.scroll_y = 0.0;
-                        self.invalidate();
-                    }
+                    let mut text = std::mem::take(&mut self.search_query);
+                    text.pop();
+                    self.set_search(text);
                 }
                 _ => {}
             }
@@ -3551,30 +4012,22 @@ impl AppState {
         }
 
         match vk {
-            VK_F5 => {
-                if let Some(root) = self.tree.as_ref().map(|t| t.root_path.clone()) {
-                    self.begin_scan(root);
-                }
-            }
+            VK_F5 => self.rescan(),
             VK_BACK => self.navigate_up(),
             VK_ESCAPE => {
                 if !self.search_query.is_empty() || self.category_filter.is_some() {
-                    self.search_query.clear();
                     self.category_filter = None;
-                    self.treemap_dirty = true;
-                    self.scroll_y = 0.0;
-                    self.invalidate();
+                    self.set_search(String::new());
                 }
             }
             VK_DELETE => {
-                if let Some(sel) = self.selected_node {
-                    self.action_recycle(sel);
-                }
+                self.deferred = self.selected_node.map(Deferred::Recycle);
             }
             0x31 => self.switch_tab(ViewTab::Treemap),
             0x32 => self.switch_tab(ViewTab::Folders),
             0x33 => self.switch_tab(ViewTab::LargestFiles),
             0x34 => self.switch_tab(ViewTab::FileTypes),
+            0x35 => self.switch_tab(ViewTab::Duplicates),
             VK_DOWN => {
                 if self.active_tab != ViewTab::Treemap {
                     self.scroll_y = (self.scroll_y + dp(48.0, self.scale)).clamp(0.0, self.scroll_info.max_scroll);
@@ -3624,10 +4077,7 @@ impl AppState {
         if ch_code >= 0x20 && ch_code != 0x7F {
             if let Some(ch) = char::from_u32(ch_code) {
                 if self.search_query.len() < 80 {
-                    self.search_query.push(ch);
-                    self.treemap_dirty = true;
-                    self.scroll_y = 0.0;
-                    self.invalidate();
+                    self.set_search(format!("{}{}", self.search_query, ch));
                 }
             }
         }
@@ -3654,8 +4104,7 @@ impl AppState {
     }
 
     fn on_set_cursor(&self) -> bool {
-        let cursor_id = if let Some(zi) = self.hovered_zone {
-            let z = &self.hit_zones[zi];
+        let cursor_id = if let Some(z) = &self.hovered_zone {
             if z.ibeam {
                 IDC_IBEAM
             } else if z.pointer {
@@ -3713,6 +4162,155 @@ pub unsafe extern "system" fn wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let result = handle_message(hwnd, msg, wparam, lparam);
+    run_deferred(hwnd);
+    result
+}
+
+/// Borrows the window's state for one short step. Never hold the result across a modal call.
+unsafe fn with_state<R>(hwnd: HWND, f: impl FnOnce(&mut AppState) -> R) -> Option<R> {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AppState;
+    if ptr.is_null() {
+        None
+    } else {
+        Some(f(&mut *ptr))
+    }
+}
+
+unsafe fn run_deferred(hwnd: HWND) {
+    let Some(action) = with_state(hwnd, |s| s.deferred.take()).flatten() else {
+        return;
+    };
+    match action {
+        Deferred::Reveal(path) => reveal_in_explorer(hwnd, &path),
+        Deferred::Browse => {
+            if let Some(folder) = browse_for_folder(hwnd, "Select a folder to analyze with StrataDisk") {
+                with_state(hwnd, |s| s.begin_scan(folder));
+            }
+        }
+        Deferred::Export => export_report(hwnd),
+        Deferred::NodeMenu { node, x, y } => show_node_menu(hwnd, node, x, y),
+        Deferred::Recycle(node) => recycle_node(hwnd, node),
+    }
+}
+
+unsafe fn export_report(hwnd: HWND) {
+    let snapshot = with_state(hwnd, |s| {
+        if s.tree.is_none() {
+            s.set_toast("Nothing to export yet".to_string(), theme::ACCENT_WARNING);
+            s.invalidate();
+        }
+        s.tree.clone().map(|tree| (tree, s.current_dir))
+    })
+    .flatten();
+    let Some((tree, dir)) = snapshot else {
+        return;
+    };
+    let folder = tree
+        .node(dir)
+        .name
+        .replace(['\\', '/', ':', '*', '?', '"', '<', '>', '|'], "_");
+    let Some(out_path) = save_file_dialog(hwnd, &format!("stratadisk_{}.csv", folder)) else {
+        return;
+    };
+    let (message, color) = match tree.export_report(&out_path, dir) {
+        Ok(()) => (format!("Exported report to {}", out_path), theme::ACCENT_SUCCESS),
+        Err(e) => (format!("Export failed: {}", e), theme::ACCENT_DANGER),
+    };
+    with_state(hwnd, |s| {
+        s.set_toast(message, color);
+        s.invalidate();
+    });
+}
+
+unsafe fn show_node_menu(hwnd: HWND, node: u32, x: i32, y: i32) {
+    let Some((is_dir, version)) =
+        with_state(hwnd, |s| s.tree.as_ref().map(|t| (t.node(node).is_dir, s.tree_version))).flatten()
+    else {
+        return;
+    };
+    let menu = CreatePopupMenu();
+    if menu.is_null() {
+        return;
+    }
+    let add = |flags: u32, id: i32, label: &str| {
+        let text = to_wide(label);
+        AppendMenuW(menu, flags, id as usize, text.as_ptr());
+    };
+    if is_dir {
+        add(MF_STRING, CMD_ZOOM, "Open Folder Here");
+    }
+    add(MF_STRING, CMD_REVEAL, "Reveal in Explorer");
+    add(MF_STRING, CMD_COPY_PATH, "Copy Full Path");
+    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    let recycle_flags = if node == 0 { MF_STRING | MF_GRAYED } else { MF_STRING };
+    add(recycle_flags, CMD_RECYCLE, "Move to Recycle Bin...");
+
+    let mut pt = POINT { x, y };
+    ClientToScreen(hwnd, &mut pt);
+    let cmd = TrackPopupMenu(
+        menu,
+        TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+        pt.x,
+        pt.y,
+        0,
+        hwnd,
+        null(),
+    );
+    DestroyMenu(menu);
+    if cmd == 0 {
+        return;
+    }
+
+    with_state(hwnd, |s| {
+        if s.tree_version != version {
+            // A scan finished while the menu was open: this id now belongs to another item.
+            s.set_toast(
+                "The scan finished while the menu was open. Please pick the item again.".to_string(),
+                theme::ACCENT_WARNING,
+            );
+            s.invalidate();
+            return;
+        }
+        match cmd {
+            CMD_ZOOM => s.navigate_to_dir(node),
+            CMD_REVEAL => s.action_reveal(node),
+            CMD_COPY_PATH => s.action_copy_path(node),
+            CMD_RECYCLE => s.deferred = Some(Deferred::Recycle(node)),
+            _ => {}
+        }
+    });
+    run_deferred(hwnd);
+}
+
+unsafe fn recycle_node(hwnd: HWND, node: u32) {
+    let Some(request) = with_state(hwnd, |s| s.recycle_request(node)).flatten() else {
+        return;
+    };
+    let kind = if request.is_dir { "folder" } else { "file" };
+    let details = format!("{}\nSize: {}\n\n{}", request.name, request.size, request.path);
+    let (title, message) = if lacks_recycle_bin(&request.path) {
+        (
+            "Delete Permanently",
+            format!(
+                "This drive usually has no Recycle Bin, so this {} may be deleted permanently.\n\nContinue?\n\n{}",
+                kind, details
+            ),
+        )
+    } else {
+        (
+            "Move to Recycle Bin",
+            format!("Move this {} to the Recycle Bin?\n\n{}", kind, details),
+        )
+    };
+    if !confirm_dialog(hwnd, title, &message) {
+        return;
+    }
+    let outcome = move_to_recycle_bin(hwnd, &request.path);
+    with_state(hwnd, |s| s.finish_recycle(request, outcome));
+}
+
+unsafe fn handle_message(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == WM_CREATE {
         let cs = lparam as *const CreateStructPrefix;
         if !cs.is_null() {
@@ -3806,7 +4404,12 @@ pub unsafe extern "system" fn wnd_proc(
             state.on_mouse_wheel(hiword_wparam(wparam));
             0
         }
-        WM_KEYDOWN | WM_SYSKEYDOWN => {
+        WM_KEYDOWN => {
+            state.on_key_down(wparam);
+            0
+        }
+        // Everything else with Alt held (Alt+F4, Alt+Space) belongs to Windows.
+        WM_SYSKEYDOWN if wparam == VK_LEFT => {
             state.on_key_down(wparam);
             0
         }
@@ -3822,7 +4425,6 @@ pub unsafe extern "system" fn wnd_proc(
             }
             0
         }
-        WM_SETFOCUS => 0,
         WM_TIMER => {
             state.on_timer();
             0
@@ -3842,11 +4444,19 @@ pub unsafe extern "system" fn wnd_proc(
             state.on_scan_done(wparam);
             0
         }
+        WM_APP_DRIVES_READY => {
+            state.on_drives_ready();
+            0
+        }
+        WM_APP_DUPES_DONE => {
+            state.on_dupes_done();
+            0
+        }
         WM_CLOSE => {
             if let Some(scan) = state.active_scan.take() {
                 scan.cancel();
             }
-            crate::win32::DestroyWindow(hwnd);
+            DestroyWindow(hwnd);
             0
         }
         WM_DESTROY => {
@@ -3866,15 +4476,4 @@ pub unsafe extern "system" fn wnd_proc(
 #[repr(C)]
 struct CreateStructPrefix {
     lp_create_params: *mut std::ffi::c_void,
-}
-
-/// Ensures `GetDC`/`ReleaseDC` remain linked if needed by helpers.
-#[allow(dead_code)]
-fn _touch_dc(hwnd: HWND) {
-    unsafe {
-        let dc = GetDC(hwnd);
-        if !dc.is_null() {
-            ReleaseDC(hwnd, dc);
-        }
-    }
 }

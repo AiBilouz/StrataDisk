@@ -1,5 +1,6 @@
 use crate::category::FileCategory;
 use crate::model::FsTree;
+use crate::query::Query;
 use crate::win32::RectF;
 
 /// Visual directory group container drawn behind its subdivided inner tiles.
@@ -15,8 +16,7 @@ pub struct TreemapGroup {
 /// Interactive leaf or collapsed-folder tile inside the treemap.
 #[derive(Clone, Debug)]
 pub struct TreemapTile {
-    pub node_id: u32,        // `u32::MAX` for synthetic "Other small items" aggregate
-    pub top_child_id: u32,   // Direct child of the currently displayed root directory
+    pub node_id: u32, // `u32::MAX` for the "+N small items" tile
     pub rect: RectF,
     pub size: u64,
     pub category: FileCategory,
@@ -64,16 +64,16 @@ struct WeightItem {
     aggregate_count: u32,
 }
 
-/// Computes a nested Bruls-Huizing-van Wijk Squarified Treemap for `root_id` within `bounds`.
+/// Lays out `root_id` as a nested squarified treemap (Bruls, Huizing, van Wijk) within `bounds`.
 pub fn compute_treemap(
     tree: &FsTree,
     root_id: u32,
     bounds: RectF,
     scale: f32,
-    search_lower: &str,
+    query: &Query,
     category_filter: Option<FileCategory>,
 ) -> TreemapLayout {
-    let has_active_filter = !search_lower.is_empty() || category_filter.is_some();
+    let has_active_filter = !query.is_any() || category_filter.is_some();
     let mut layout = TreemapLayout {
         bounds,
         groups: Vec::new(),
@@ -89,11 +89,10 @@ pub fn compute_treemap(
     layout_recursive(
         tree,
         root_id,
-        u32::MAX,
         bounds,
         0,
         scale,
-        search_lower,
+        query,
         category_filter,
         has_active_filter,
         &mut layout,
@@ -106,11 +105,10 @@ pub fn compute_treemap(
 fn layout_recursive(
     tree: &FsTree,
     dir_id: u32,
-    enclosing_top_child: u32,
     bounds: RectF,
     depth: u8,
     scale: f32,
-    search_lower: &str,
+    query: &Query,
     category_filter: Option<FileCategory>,
     has_active_filter: bool,
     layout: &mut TreemapLayout,
@@ -147,16 +145,9 @@ fn layout_recursive(
             continue;
         }
 
-        let top_child = if depth == 0 {
-            item.node_id
-        } else {
-            enclosing_top_child
-        };
-
         if item.is_aggregate {
             layout.tiles.push(TreemapTile {
                 node_id: u32::MAX,
-                top_child_id: top_child,
                 rect,
                 size: item.size,
                 category: FileCategory::Other,
@@ -201,24 +192,23 @@ fn layout_recursive(
                 layout_recursive(
                     tree,
                     item.node_id,
-                    top_child,
                     content_rect,
                     depth + 1,
                     scale,
-                    search_lower,
+                    query,
                     category_filter,
                     has_active_filter,
                     layout,
                 );
             }
         } else {
-            let matched = node_matches(tree, item.node_id, search_lower, category_filter);
+            let matched = category_filter.is_none_or(|cat| node.category == cat)
+                && query.matches_path(tree, item.node_id);
             if matched && has_active_filter {
                 layout.matched_tile_count += 1;
             }
             layout.tiles.push(TreemapTile {
                 node_id: item.node_id,
-                top_child_id: top_child,
                 rect,
                 size: item.size,
                 category: node.category,
@@ -240,40 +230,6 @@ fn has_nonzero_child(tree: &FsTree, dir_id: u32) -> bool {
         })
 }
 
-fn node_matches(
-    tree: &FsTree,
-    node_id: u32,
-    search_lower: &str,
-    category_filter: Option<FileCategory>,
-) -> bool {
-    let n = tree.node(node_id);
-    if let Some(cat) = category_filter {
-        if n.category != cat {
-            return false;
-        }
-    }
-    if search_lower.is_empty() {
-        return true;
-    }
-    if let Some(ext_q) = search_lower.strip_prefix('.') {
-        // Exact extension match for ".ext" queries (e.g. ".rs" won't match ".safetensors")
-        return !n.is_dir && !ext_q.is_empty() && n.ext.as_ref() == ext_q;
-    }
-    if n.name.to_ascii_lowercase().contains(search_lower) {
-        return true;
-    }
-    if !n.ext.is_empty() && n.ext.contains(search_lower) {
-        return true;
-    }
-    // Check if parent folder name matches when searching for a folder
-    if n.parent != crate::model::NO_PARENT {
-        if tree.node(n.parent).name.to_ascii_lowercase().contains(search_lower) {
-            return true;
-        }
-    }
-    false
-}
-
 fn collect_sorted_children(
     tree: &FsTree,
     dir_id: u32,
@@ -292,7 +248,7 @@ fn collect_sorted_children(
         return Vec::new();
     }
 
-    // Aggregate sub-pixel tiny slivers (< 24 sq px or beyond max_individual) cleanly
+    // Items too small to see, or beyond max_individual, share one "+N small items" tile
     let min_px_area = 26.0f64;
     let total_f = total as f64;
     let area_f = area_px as f64;
@@ -339,7 +295,6 @@ fn inset_clamped(r: RectF, pad: f32) -> RectF {
     RectF::new(r.x + dx, r.y + dy, (r.width - dx * 2.0).max(0.0), (r.height - dy * 2.0).max(0.0))
 }
 
-/// Core Bruls-Huizing-van Wijk Squarified Treemap layout algorithm.
 /// Expects `items` sorted descending by `size`. Produces non-overlapping rectangles filling `bounds`.
 fn squarify(items: &[WeightItem], bounds: RectF, out: &mut Vec<(WeightItem, RectF)>) {
     let total_size: u64 = items.iter().map(|i| i.size).sum();

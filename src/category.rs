@@ -1,4 +1,4 @@
-/// Semantic file classification and curated dark-mode jewel color palette.
+//! Maps file extensions to categories and their colours.
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -120,7 +120,7 @@ pub fn classify_extension(ext: &str) -> FileCategory {
 
         // Video & Audio
         "mp4" | "mkv" | "mov" | "avi" | "wmv" | "webm" | "m4v" | "flv" | "mpeg" | "mpg"
-        | "ts_vid" | "m2ts" | "vob" | "3gp" | "mp3" | "wav" | "flac" | "aac" | "ogg"
+        | "m2ts" | "vob" | "3gp" | "mp3" | "wav" | "flac" | "aac" | "ogg"
         | "opus" | "m4a" | "wma" | "aiff" | "mid" | "midi" => FileCategory::Media,
 
         // Images & Vector/Design
@@ -150,7 +150,7 @@ pub fn classify_extension(ext: &str) -> FileCategory {
         "json" | "jsonl" | "ndjson" | "csv" | "tsv" | "parquet" | "arrow" | "feather"
         | "avro" | "db" | "sqlite" | "sqlite3" | "mdb" | "accdb" | "mdf" | "ldf" | "bak"
         | "bson" | "h5" | "hdf5" | "npy" | "npz" | "pkl" | "pickle" | "pt" | "pth" | "onnx"
-        | "safetensors" | "gguf" | "bin" | "dat" | "stl" | "obj3d" | "ply" | "glb"
+        | "safetensors" | "gguf" | "bin" | "dat" | "stl" | "ply" | "glb"
         | "gltf" | "fbx" | "blend" | "dae" | "3ds" | "step" | "stp" | "iges" | "dcm" => {
             FileCategory::DataAnd3D
         }

@@ -8,22 +8,22 @@ use std::time::Instant;
 use crate::model::{FsTree, RawNode, NO_PARENT};
 use crate::win32::{
     to_wide, FindClose, FindFirstFileExW, FindNextFileW, GetDiskFreeSpaceExW, GetDriveTypeW,
-    GetLogicalDriveStringsW, GetVolumeInformationW, PostMessageW, FILE_ATTRIBUTE_DIRECTORY,
+    GetLogicalDriveStringsW, PostMessageW, FILE_ATTRIBUTE_DIRECTORY,
     FILE_ATTRIBUTE_REPARSE_POINT, FIND_EX_INFO_BASIC, FIND_EX_SEARCH_NAME_MATCH,
-    FIND_FIRST_EX_LARGE_FETCH, HWND, INVALID_HANDLE_VALUE, WIN32_FIND_DATAW, WM_APP_SCAN_DONE,
+    FIND_FIRST_EX_LARGE_FETCH, HWND, INVALID_HANDLE_VALUE, WIN32_FIND_DATAW, WM_APP_DRIVES_READY,
+    WM_APP_SCAN_DONE,
 };
 
+/// Set on reparse tags that stand in for another location (junctions, symlinks, mount points).
+const REPARSE_TAG_NAME_SURROGATE: u32 = 0x2000_0000;
+
 #[derive(Clone, Debug)]
-#[allow(dead_code)]
 pub struct DriveInfo {
-    pub root: String,       // e.g. "C:\\"
-    pub letter: String,     // e.g. "C:"
-    pub label: String,      // e.g. "Windows"
-    pub fs_name: String,    // e.g. "NTFS"
+    pub root: String,   // "C:\\"
+    pub letter: String, // "C:"
     pub total_bytes: u64,
     pub free_bytes: u64,
     pub used_bytes: u64,
-    pub drive_type: u32,
 }
 
 impl DriveInfo {
@@ -36,7 +36,8 @@ impl DriveInfo {
     }
 }
 
-/// Enumerates mounted Windows logical drives with capacity and volume labels.
+/// Lists mounted drives with their capacity. Can block for a long time on a dead network drive, so
+/// the UI goes through `enumerate_drives_async`.
 pub fn enumerate_drives() -> Vec<DriveInfo> {
     let mut buf = [0u16; 256];
     let len = unsafe { GetLogicalDriveStringsW(buf.len() as u32, buf.as_mut_ptr()) } as usize;
@@ -73,38 +74,31 @@ pub fn enumerate_drives() -> Vec<DriveInfo> {
             continue;
         }
 
-        let mut vol_name = [0u16; 128];
-        let mut fs_name = [0u16; 64];
-        unsafe {
-            GetVolumeInformationW(
-                wide.as_ptr(),
-                vol_name.as_mut_ptr(),
-                vol_name.len() as u32,
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                fs_name.as_mut_ptr(),
-                fs_name.len() as u32,
-            );
-        }
-        let vlen = vol_name.iter().position(|&c| c == 0).unwrap_or(0);
-        let flen = fs_name.iter().position(|&c| c == 0).unwrap_or(0);
-        let label = String::from_utf16_lossy(&vol_name[..vlen]);
-        let fs = String::from_utf16_lossy(&fs_name[..flen]);
         let letter = root.trim_end_matches('\\').to_string();
 
         drives.push(DriveInfo {
             root,
             letter,
-            label,
-            fs_name: fs,
             total_bytes: total,
             free_bytes: free,
             used_bytes: total.saturating_sub(free),
-            drive_type: dtype,
         });
     }
     drives
+}
+
+/// Enumerates drives on a worker thread and posts `WM_APP_DRIVES_READY` once `slot` is filled.
+pub fn enumerate_drives_async(slot: Arc<Mutex<Option<Vec<DriveInfo>>>>, hwnd: HWND) {
+    let hwnd_raw = hwnd as usize;
+    thread::spawn(move || {
+        let drives = enumerate_drives();
+        if let Ok(mut guard) = slot.lock() {
+            *guard = Some(drives);
+        }
+        unsafe {
+            PostMessageW(hwnd_raw as HWND, WM_APP_DRIVES_READY, 0, 0);
+        }
+    });
 }
 
 /// Live progress and synchronization handle for an in-flight background scan.
@@ -115,7 +109,6 @@ pub struct ScanHandle {
     pub bytes_scanned: AtomicU64,
     pub errors_skipped: AtomicU64,
     pub cancelled: AtomicBool,
-    pub finished: AtomicBool,
     pub started_at: Instant,
     pub result: Mutex<Option<FsTree>>,
 }
@@ -141,18 +134,29 @@ struct SharedState {
     raw_nodes: Vec<RawNode>,
 }
 
-/// Normalizes a user-supplied Windows directory path cleanly.
+/// Turns user input into an absolute path without a trailing separator (drive roots keep theirs).
+///
+/// The scanner uses the `\\?\` prefix, which switches off Windows' own path normalisation, so `.`,
+/// `..`, relative paths and forward slashes all have to be resolved here.
 pub fn normalize_root_path(path: &str) -> String {
-    let trimmed = path.trim().trim_matches('"');
-    let replaced = trimmed.replace('/', "\\");
-    // Preserve drive root "C:\"
-    if replaced.len() == 2 && replaced.as_bytes()[1] == b':' {
-        return format!("{}\\", replaced);
+    let cleaned = path.trim().trim_matches('"').replace('/', "\\");
+    let is_bare_drive = cleaned.len() == 2 && cleaned.as_bytes()[1] == b':';
+    let absolute = if is_bare_drive {
+        format!("{}\\", cleaned)
+    } else if cleaned.starts_with(r"\\?\") {
+        cleaned
+    } else {
+        std::path::absolute(&cleaned)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or(cleaned)
+    };
+
+    let trimmed = absolute.trim_end_matches('\\');
+    if trimmed.ends_with(':') {
+        format!("{}\\", trimmed)
+    } else {
+        trimmed.to_string()
     }
-    if replaced.len() == 3 && replaced.as_bytes()[1] == b':' && replaced.as_bytes()[2] == b'\\' {
-        return replaced;
-    }
-    replaced.trim_end_matches('\\').to_string()
 }
 
 /// Formats a directory search wildcard using Win32 extended-length path prefix (`\\?\`)
@@ -175,7 +179,7 @@ fn build_find_pattern(dir: &str) -> Vec<u16> {
     to_wide(&pattern)
 }
 
-/// Synchronously runs the multi-threaded parallel Win32 scanner (used both by UI background launcher & tests/benchmarks).
+/// Scans `root_path` on a pool of worker threads and returns once the tree is complete.
 pub fn scan_directory_sync(root_path: &str, progress: Option<&Arc<ScanHandle>>) -> FsTree {
     let started = Instant::now();
     let root = normalize_root_path(root_path);
@@ -265,7 +269,7 @@ pub fn scan_directory_sync(root_path: &str, progress: Option<&Arc<ScanHandle>>) 
                     break;
                 };
 
-                // Scan this single directory completely lock-free via FindFirstFileExW
+                // List this directory without holding the lock
                 local_entries.clear();
                 let mut local_files = 0u64;
                 let mut local_dirs = 0u64;
@@ -288,7 +292,6 @@ pub fn scan_directory_sync(root_path: &str, progress: Option<&Arc<ScanHandle>>) 
                     local_err += 1;
                 } else {
                     loop {
-                        // Fast skip "." and ".." without UTF-16 allocation
                         let c0 = find_data.cFileName[0];
                         let c1 = find_data.cFileName[1];
                         let c2 = find_data.cFileName[2];
@@ -304,7 +307,10 @@ pub fn scan_directory_sync(root_path: &str, progress: Option<&Arc<ScanHandle>>) 
                             let name = String::from_utf16_lossy(&find_data.cFileName[..nlen]);
                             let attrs = find_data.dwFileAttributes;
                             let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
-                            let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+                            // Don't follow junctions and symlinks: they loop or count data twice.
+                            // Other reparse points (OneDrive folders, for one) hold real content.
+                            let is_link = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                                && (find_data.dwReserved0 & REPARSE_TAG_NAME_SURROGATE) != 0;
                             let size = if is_dir {
                                 0
                             } else {
@@ -321,7 +327,7 @@ pub fn scan_directory_sync(root_path: &str, progress: Option<&Arc<ScanHandle>>) 
                                 local_bytes = local_bytes.saturating_add(size);
                             }
 
-                            local_entries.push((name, size, modified, is_dir, is_reparse));
+                            local_entries.push((name, size, modified, is_dir, is_link));
                         }
 
                         if unsafe { FindNextFileW(handle, &mut find_data) } == 0 {
@@ -352,7 +358,7 @@ pub fn scan_directory_sync(root_path: &str, progress: Option<&Arc<ScanHandle>>) 
                     }
                 }
 
-                // Commit batch to shared arena once per directory (preserves topological parent < child invariant!)
+                // Append the whole directory in one go, so a parent's index is always below its children's
                 {
                     let (lock, cvar) = &*st;
                     let mut guard = lock.lock().unwrap();
@@ -362,9 +368,9 @@ pub fn scan_directory_sync(root_path: &str, progress: Option<&Arc<ScanHandle>>) 
                         .unwrap_or(false);
 
                     if !cancelled {
-                        for (name, size, modified, is_dir, is_reparse) in local_entries.drain(..) {
+                        for (name, size, modified, is_dir, is_link) in local_entries.drain(..) {
                             let new_id = guard.raw_nodes.len() as u32;
-                            let child_path = if is_dir && !is_reparse {
+                            let child_path = if is_dir && !is_link {
                                 let mut full = String::with_capacity(work.path.len() + name.len() + 2);
                                 full.push_str(&work.path);
                                 if !full.ends_with('\\') {
@@ -425,7 +431,6 @@ pub fn start_scan_async(root_path: String, hwnd: HWND, scan_generation: usize) -
         bytes_scanned: AtomicU64::new(0),
         errors_skipped: AtomicU64::new(0),
         cancelled: AtomicBool::new(false),
-        finished: AtomicBool::new(false),
         started_at: Instant::now(),
         result: Mutex::new(None),
     });
@@ -439,7 +444,6 @@ pub fn start_scan_async(root_path: String, hwnd: HWND, scan_generation: usize) -
             if let Ok(mut slot) = bg.result.lock() {
                 *slot = Some(tree);
             }
-            bg.finished.store(true, Ordering::Release);
             unsafe {
                 PostMessageW(hwnd_raw as HWND, WM_APP_SCAN_DONE, scan_generation, 0);
             }

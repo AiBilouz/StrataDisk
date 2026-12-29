@@ -12,7 +12,7 @@ fn main() {
     let rc_path = out_dir.join("app.rc");
     let res_obj_path = out_dir.join("app_res.o");
 
-    // 1. Generate crisp multi-resolution RGBA Windows icon (16, 32, 48px)
+    // 1. Icon (16, 32, 48px)
     let ico_bytes = generate_ico(&[16, 32, 48]);
     fs::write(&ico_path, ico_bytes).expect("failed to write app.ico");
 

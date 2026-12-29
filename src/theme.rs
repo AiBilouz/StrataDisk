@@ -1,4 +1,4 @@
-/// Warm Architectural Paper & Terracotta Ink palette + DPI-aware layout tokens.
+//! Colour palette and DPI helpers.
 
 pub const BG_BASE: u32 = 0xFFF5F1E8;        // Warm alabaster drafting canvas
 pub const BG_CHROME: u32 = 0xFFEDE7DC;      // Warm stone toolbar & status bar
@@ -55,20 +55,6 @@ pub fn fade_to_paper(argb: u32, amount: f32) -> u32 {
     let nr = (r + (235.0 - r) * amount).clamp(0.0, 255.0) as u32;
     let ng = (g + (230.0 - g) * amount).clamp(0.0, 255.0) as u32;
     let nb = (b + (220.0 - b) * amount).clamp(0.0, 255.0) as u32;
-    (a << 24) | (nr << 16) | (ng << 8) | nb
-}
-
-/// Lightens ARGB color toward white (`amount` in 0..1).
-#[allow(dead_code)]
-#[inline]
-pub fn lighten_color(argb: u32, amount: f32) -> u32 {
-    let a = (argb >> 24) & 0xFF;
-    let r = ((argb >> 16) & 0xFF) as f32;
-    let g = ((argb >> 8) & 0xFF) as f32;
-    let b = (argb & 0xFF) as f32;
-    let nr = (r + (255.0 - r) * amount).clamp(0.0, 255.0) as u32;
-    let ng = (g + (255.0 - g) * amount).clamp(0.0, 255.0) as u32;
-    let nb = (b + (255.0 - b) * amount).clamp(0.0, 255.0) as u32;
     (a << 24) | (nr << 16) | (ng << 8) | nb
 }
 

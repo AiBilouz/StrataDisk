@@ -1,4 +1,4 @@
-/// Formatting utilities for sizes, counts, durations, percentages, and CSV/JSON escaping.
+//! Formatting for sizes, counts, durations, percentages, and CSV/JSON escaping.
 
 pub fn format_bytes(bytes: u64) -> String {
     const KB: f64 = 1024.0;

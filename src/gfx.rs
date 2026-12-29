@@ -660,7 +660,7 @@ impl Canvas {
         bbox.width
     }
 
-    // ---------- Crisp anti-aliased vector UI icons ----------
+    // ---------- Icons ----------
 
     pub fn draw_app_logo(&self, x: f32, y: f32, size: f32) {
         // Flat architectural mark in matte charcoal ink with mineral proportion blocks

@@ -4,9 +4,11 @@ use std::io::{BufWriter, Write};
 
 use crate::category::{classify_extension, extract_extension_lower, FileCategory};
 use crate::format::{csv_escape, json_escape};
+use crate::query::NO_EXTENSION;
 use crate::win32::format_filetime_local;
 
 pub const NO_PARENT: u32 = u32::MAX;
+pub const MAX_LARGEST: usize = 500;
 
 #[derive(Clone, Debug)]
 pub struct FsNode {
@@ -50,7 +52,7 @@ pub struct FsTree {
     pub category_totals: [CategoryStat; 9],
 }
 
-/// Raw entry emitted during scanning before final arena aggregation.
+/// One entry as found by the scanner, before sizes are added up.
 pub struct RawNode {
     pub name: String,
     pub parent: u32,
@@ -60,7 +62,7 @@ pub struct RawNode {
 }
 
 impl FsTree {
-    /// Builds a compact, cache-friendly `FsTree` from topologically ordered raw scan entries.
+    /// Builds the tree from raw scan entries.
     /// Requirement: `raw[0]` is root, and for every `i > 0`, `raw[i].parent < i`.
     pub fn from_raw(
         root_path: String,
@@ -99,7 +101,7 @@ impl FsTree {
             });
         }
 
-        // Prefix-sum child offsets for a single contiguous children pool (zero per-dir Vec overhead)
+        // All child lists share one pool; each directory owns a contiguous slice of it
         let mut total_edges = 0u32;
         for i in 0..count {
             nodes[i].children_start = total_edges;
@@ -118,7 +120,7 @@ impl FsTree {
             }
         }
 
-        // Bottom-up iterative size, file_count, dir_count, and latest modified propagation (O(N), zero stack recursion)
+        // Children come after parents, so walking backwards adds each subtree up before its parent
         for idx in (1..count).rev() {
             let p = nodes[idx].parent as usize;
             if p < count {
@@ -151,7 +153,7 @@ impl FsTree {
             }
         }
 
-        // Assign dominant category to each directory (for clean collapsed directory tiles)
+        // A collapsed folder tile takes the colour of its largest child
         for i in (0..count).rev() {
             if nodes[i].is_dir {
                 let start = nodes[i].children_start as usize;
@@ -192,7 +194,7 @@ impl FsTree {
             cat_totals[cidx].files += 1;
 
             let ext_key: &str = if node.ext.is_empty() {
-                "(no ext)"
+                NO_EXTENSION
             } else {
                 &node.ext
             };
@@ -205,24 +207,12 @@ impl FsTree {
             all_files.push(idx as u32);
         }
 
-        // Partial sort for Top 500 largest files (O(N) average via select_nth_unstable)
-        const MAX_LARGEST: usize = 500;
-        let cmp_desc = |&a: &u32, &b: &u32| {
-            self.nodes[b as usize]
-                .size
-                .cmp(&self.nodes[a as usize].size)
-                .then_with(|| self.nodes[a as usize].name.cmp(&self.nodes[b as usize].name))
-        };
-        if all_files.len() > MAX_LARGEST {
-            all_files.select_nth_unstable_by(MAX_LARGEST, cmp_desc);
-            all_files.truncate(MAX_LARGEST);
-        }
-        all_files.sort_unstable_by(cmp_desc);
+        self.keep_largest(&mut all_files, MAX_LARGEST);
 
         let mut ext_stats: Vec<ExtStat> = ext_map
             .into_iter()
             .map(|(ext, (category, bytes, files))| ExtStat {
-                ext: if ext == "(no ext)" {
+                ext: if ext == NO_EXTENSION {
                     ext.to_string()
                 } else {
                     format!(".{}", ext)
@@ -237,6 +227,35 @@ impl FsTree {
         self.category_totals = cat_totals;
         self.largest_files = all_files;
         self.ext_stats = ext_stats;
+    }
+
+    /// Reduces `files` to its `limit` largest entries, sorted by size descending.
+    pub fn keep_largest(&self, files: &mut Vec<u32>, limit: usize) {
+        let by_size_desc = |&a: &u32, &b: &u32| {
+            let (na, nb) = (self.node(a), self.node(b));
+            nb.size.cmp(&na.size).then_with(|| na.name.cmp(&nb.name))
+        };
+        if files.len() > limit {
+            files.select_nth_unstable_by(limit, by_size_desc);
+            files.truncate(limit);
+        }
+        files.sort_unstable_by(by_size_desc);
+    }
+
+    /// Follows folder names down from the scan root, stopping at the deepest one that still exists.
+    pub fn resolve_dir(&self, relative: &str) -> u32 {
+        let mut current = 0u32;
+        for segment in relative.split('\\').filter(|s| !s.is_empty()) {
+            let next = self.children_of(current).iter().copied().find(|&id| {
+                let n = self.node(id);
+                n.is_dir && !n.deleted && n.name.as_ref() == segment
+            });
+            match next {
+                Some(id) => current = id,
+                None => break,
+            }
+        }
+        current
     }
 
     #[inline]
@@ -335,7 +354,7 @@ impl FsTree {
         chain
     }
 
-    /// Marks `id` (and any descendants) as deleted in memory, updating all ancestor sizes & stats instantly.
+    /// Marks `id` and everything below it as deleted, and updates sizes and counts up to the root.
     pub fn mark_deleted(&mut self, id: u32) {
         if id == 0 || (id as usize) >= self.nodes.len() || self.nodes[id as usize].deleted {
             return;
@@ -431,9 +450,10 @@ impl FsTree {
             writeln!(w, "  ]")?;
             writeln!(w, "}}")?;
         } else {
+            // The BOM makes Excel read accented file names as UTF-8.
             writeln!(
                 w,
-                "Name,Path,Type,Category,Bytes,Percent,Files,Folders,Modified"
+                "\u{FEFF}Name,Path,Type,Category,Bytes,Percent,Files,Folders,Modified"
             )?;
             for &cid in self.children_of(dir_id) {
                 let n = &self.nodes[cid as usize];

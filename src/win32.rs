@@ -70,6 +70,8 @@ pub const WM_MOUSELEAVE: u32 = 0x02A3;
 pub const WM_DROPFILES: u32 = 0x0233;
 pub const WM_DPICHANGED: u32 = 0x02E0;
 pub const WM_APP_SCAN_DONE: u32 = 0x8001;
+pub const WM_APP_DRIVES_READY: u32 = 0x8002;
+pub const WM_APP_DUPES_DONE: u32 = 0x8003;
 
 // Virtual keys
 pub const VK_BACK: usize = 0x08;
@@ -144,6 +146,12 @@ pub const FOF_ALLOWUNDO: u16 = 0x0040;
 pub const FOF_NOCONFIRMATION: u16 = 0x0010;
 pub const FOF_SILENT: u16 = 0x0004;
 pub const FOF_NOERRORUI: u16 = 0x0400;
+pub const FOF_WANTNUKEWARNING: u16 = 0x4000;
+
+pub const SEM_FAILCRITICALERRORS: u32 = 0x0001;
+const ERROR_CANCELLED: i32 = 1223;
+const DE_OPCANCELLED: i32 = 0x75;
+const MAX_PATH: usize = 260;
 
 // BrowseForFolder flags
 pub const BIF_RETURNONLYFSDIRS: u32 = 0x0000_0001;
@@ -441,6 +449,7 @@ extern "system" {
     pub fn FindNextFileW(hFindFile: HANDLE, lpFindFileData: *mut WIN32_FIND_DATAW) -> BOOL;
     pub fn FindClose(hFindFile: HANDLE) -> BOOL;
     pub fn GetLogicalDriveStringsW(nBufferLength: u32, lpBuffer: *mut u16) -> u32;
+    pub fn SetErrorMode(uMode: u32) -> u32;
     pub fn GetDriveTypeW(lpRootPathName: *const u16) -> u32;
     pub fn GetDiskFreeSpaceExW(
         lpDirectoryName: *const u16,
@@ -483,6 +492,8 @@ extern "system" {
     pub fn ShowWindow(hWnd: HWND, nCmdShow: i32) -> BOOL;
     pub fn UpdateWindow(hWnd: HWND) -> BOOL;
     pub fn DestroyWindow(hWnd: HWND) -> BOOL;
+    pub fn SetCapture(hWnd: HWND) -> HWND;
+    pub fn ReleaseCapture() -> BOOL;
     pub fn PostQuitMessage(nExitCode: i32);
     pub fn GetMessageW(lpMsg: *mut MSG, hWnd: HWND, wMsgFilterMin: u32, wMsgFilterMax: u32) -> BOOL;
     pub fn TranslateMessage(lpMsg: *const MSG) -> BOOL;
@@ -590,6 +601,39 @@ extern "system" {
 #[link(name = "comdlg32")]
 extern "system" {
     pub fn GetSaveFileNameW(arg1: *mut OPENFILENAMEW) -> BOOL;
+}
+
+#[link(name = "bcrypt")]
+extern "system" {
+    pub fn BCryptOpenAlgorithmProvider(
+        phAlgorithm: *mut *mut c_void,
+        pszAlgId: *const u16,
+        pszImplementation: *const u16,
+        dwFlags: u32,
+    ) -> i32;
+    pub fn BCryptCloseAlgorithmProvider(hAlgorithm: *mut c_void, dwFlags: u32) -> i32;
+    pub fn BCryptCreateHash(
+        hAlgorithm: *mut c_void,
+        phHash: *mut *mut c_void,
+        pbHashObject: *mut u8,
+        cbHashObject: u32,
+        pbSecret: *const u8,
+        cbSecret: u32,
+        dwFlags: u32,
+    ) -> i32;
+    pub fn BCryptHashData(
+        hHash: *mut c_void,
+        pbInput: *const u8,
+        cbInput: u32,
+        dwFlags: u32,
+    ) -> i32;
+    pub fn BCryptFinishHash(
+        hHash: *mut c_void,
+        pbOutput: *mut u8,
+        cbOutput: u32,
+        dwFlags: u32,
+    ) -> i32;
+    pub fn BCryptDestroyHash(hHash: *mut c_void) -> i32;
 }
 
 #[link(name = "gdiplus")]
@@ -931,7 +975,7 @@ pub fn paste_from_clipboard(hwnd: HWND) -> Option<String> {
         let ptr = GlobalLock(handle) as *const u16;
         let out = if !ptr.is_null() {
             let mut len = 0usize;
-            while *ptr.add(len) != 0 && len < 512 {
+            while len < 512 && *ptr.add(len) != 0 {
                 len += 1;
             }
             let slice = std::slice::from_raw_parts(ptr, len);
@@ -963,10 +1007,25 @@ pub fn reveal_in_explorer(hwnd: HWND, path: &str) {
     }
 }
 
-/// Moves a file or folder safely to the Windows Recycle Bin (`FOF_ALLOWUNDO`).
-pub fn move_to_recycle_bin(hwnd: HWND, path: &str) -> bool {
-    // SHFileOperationW requires double-null-terminated string
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum RecycleOutcome {
+    Done,
+    Cancelled,
+    PathTooLong,
+    Failed,
+}
+
+/// Moves a file or folder to the Recycle Bin.
+///
+/// Windows silently deletes for good when an item cannot be recycled (too large for the bin, bin
+/// disabled, network or removable drive). `FOF_WANTNUKEWARNING` makes the shell ask first.
+pub fn move_to_recycle_bin(hwnd: HWND, path: &str) -> RecycleOutcome {
+    // pFrom is a list: each path is NUL-terminated and the list ends with an extra NUL.
     let mut from: Vec<u16> = OsStr::new(path).encode_wide().collect();
+    if from.len() >= MAX_PATH {
+        // SHFileOperationW does not support long paths, with or without the \\?\ prefix.
+        return RecycleOutcome::PathTooLong;
+    }
     from.push(0);
     from.push(0);
 
@@ -975,15 +1034,32 @@ pub fn move_to_recycle_bin(hwnd: HWND, path: &str) -> bool {
         wFunc: FO_DELETE,
         pFrom: from.as_ptr(),
         pTo: null(),
-        fFlags: FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI,
+        fFlags: FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING | FOF_SILENT | FOF_NOERRORUI,
         fAnyOperationsAborted: 0,
         hNameMappings: null_mut(),
         lpszProgressTitle: null(),
     };
-    unsafe {
-        let rc = SHFileOperationW(&mut op);
-        rc == 0 && op.fAnyOperationsAborted == 0
+    let rc = unsafe { SHFileOperationW(&mut op) };
+    if rc == ERROR_CANCELLED || rc == DE_OPCANCELLED || (rc == 0 && op.fAnyOperationsAborted != 0) {
+        RecycleOutcome::Cancelled
+    } else if rc == 0 {
+        RecycleOutcome::Done
+    } else {
+        RecycleOutcome::Failed
     }
+}
+
+/// True for drives that normally have no Recycle Bin, where "recycling" means permanent deletion.
+pub fn lacks_recycle_bin(path: &str) -> bool {
+    if path.starts_with(r"\\") {
+        return true;
+    }
+    let Some(root) = path.get(..3) else {
+        return false;
+    };
+    let wide = to_wide(root);
+    // 2 = removable, 4 = network
+    matches!(unsafe { GetDriveTypeW(wide.as_ptr()) }, 2 | 4)
 }
 
 /// Opens the native Windows folder chooser dialog.
